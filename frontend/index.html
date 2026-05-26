@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Crosswalker</title>
+    <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+    <div id="app">
+        <header>
+            <h1>Crosswalker</h1>
+            <p class="subtitle">Crosswalk election results to precinct boundaries</p>
+        </header>
+
+        <!-- Step indicators -->
+        <nav id="steps">
+            <span class="step active" data-step="1">1. Upload</span>
+            <span class="step" data-step="2">2. Configure</span>
+            <span class="step" data-step="3">3. Crosswalk</span>
+            <span class="step" data-step="4">4. Review</span>
+            <span class="step" data-step="5">5. Export</span>
+        </nav>
+
+        <!-- Step 1: Upload -->
+        <section id="step-upload" class="panel active">
+            <h2>Upload Files</h2>
+            <div class="upload-row">
+                <div class="upload-box" id="drop-shapefile">
+                    <p class="upload-label">Shapefile (.zip or .shp)</p>
+                    <input type="file" id="input-shapefile" accept=".zip,.shp">
+                    <p class="upload-status" id="status-shapefile"></p>
+                </div>
+                <div class="upload-box" id="drop-csv">
+                    <p class="upload-label">CSV Results (.csv or .txt)</p>
+                    <input type="file" id="input-csv" accept=".csv,.txt">
+                    <p class="upload-status" id="status-csv"></p>
+                </div>
+            </div>
+            <button id="btn-to-configure" class="btn primary" disabled>
+                Continue to Configure &rarr;
+            </button>
+        </section>
+
+        <!-- Step 2: Configure -->
+        <section id="step-configure" class="panel">
+            <h2>Configure Columns</h2>
+            <div class="config-grid">
+                <div class="config-section">
+                    <h3>Shapefile</h3>
+                    <label>Precinct column <select id="sel-shp-pct"></select></label>
+                    <label>County column (optional) <select id="sel-shp-county"><option value="">— none —</option></select></label>
+                    <label>FIPS column (optional) <select id="sel-shp-fips"><option value="">— none —</option></select></label>
+                </div>
+                <div class="config-section">
+                    <h3>CSV</h3>
+                    <label>Precinct column <select id="sel-csv-pct"></select></label>
+                    <label>County column (optional) <select id="sel-csv-county"><option value="">— none —</option></select></label>
+                    <h4>Results columns</h4>
+                    <div id="results-checkboxes" class="checkbox-grid"></div>
+                </div>
+            </div>
+            <div class="btn-row">
+                <button id="btn-back-upload" class="btn">Back</button>
+                <button id="btn-run-crosswalk" class="btn primary">Run Crosswalk &rarr;</button>
+            </div>
+        </section>
+
+        <!-- Step 3: Running -->
+        <section id="step-running" class="panel">
+            <h2>Running Crosswalk...</h2>
+            <p class="running-msg">Matching precincts. This may take a moment.</p>
+            <div class="spinner"></div>
+        </section>
+
+        <!-- Step 4: Review -->
+        <section id="step-review" class="panel">
+            <h2>Review Matches</h2>
+            <div id="review-summary" class="summary-bar"></div>
+            <div id="review-controls">
+                <input type="text" id="filter-input" placeholder="Filter precincts..." class="filter-input">
+                <select id="filter-method">
+                    <option value="">All methods</option>
+                    <option value="exact_pct">Exact</option>
+                    <option value="normalized_pct">Normalized</option>
+                    <option value="numeric_id">Numeric ID</option>
+                    <option value="fuzzy_pct">Fuzzy</option>
+                    <option value="none">Unmatched</option>
+                    <option value="admin_bucket">Admin bucket</option>
+                </select>
+            </div>
+            <div class="table-wrapper">
+                <table id="review-table">
+                    <thead>
+                        <tr>
+                            <th>Reported Precinct</th>
+                            <th>Matched PCT</th>
+                            <th>Method</th>
+                            <th>Conf.</th>
+                            <th>Alt 1</th>
+                            <th>Alt 2</th>
+                            <th>Manual Match</th>
+                            <th>Notes</th>
+                        </tr>
+                    </thead>
+                    <tbody id="review-body"></tbody>
+                </table>
+            </div>
+            <div id="orphan-panel" class="orphan-panel" style="display:none">
+                <button id="orphan-toggle" class="orphan-toggle"></button>
+                <div id="orphan-list" class="orphan-list" style="display:none"></div>
+            </div>
+            <div class="btn-row">
+                <button id="btn-back-configure" class="btn">Back</button>
+                <button id="btn-save-review" class="btn">Save Changes</button>
+                <button id="btn-export" class="btn primary">Export GPKG &rarr;</button>
+            </div>
+        </section>
+
+        <!-- Step 5: Export -->
+        <section id="step-export" class="panel">
+            <h2>Export Complete</h2>
+            <p id="export-status"></p>
+            <button id="btn-start-over" class="btn">Start Over</button>
+        </section>
+    </div>
+
+    <script src="/app.js"></script>
+</body>
+</html>
