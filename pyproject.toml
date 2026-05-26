@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crosswalker"
+version = "0.1.0"
+description = "Crosswalk election results (CSV) to precinct boundaries (shapefile)"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.100",
+    "uvicorn[standard]>=0.20",
+    "geopandas>=0.14",
+    "pandas>=2.0",
+    "rapidfuzz>=3.0",
+    "shapely>=2.0",
+    "fiona>=1.9",
+    "python-multipart>=0.0.6",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0", "httpx>=0.24"]
+
+[tool.setuptools.packages.find]
+include = ["crosswalker*"]
