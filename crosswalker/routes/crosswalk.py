@@ -103,7 +103,7 @@ def get_results(request: Request):
 
     shapefile_pcts = session.get("shapefile_pcts", [])
 
-    records = df.where(df.notna(), "").to_dict(orient="records")
+    records = df.astype(object).where(df.notna(), None).to_dict(orient="records")
     return {
         "rows": records,
         "shapefile_pcts": shapefile_pcts,
