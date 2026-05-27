@@ -64,6 +64,7 @@ const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
         isMulti
         autoFocus
         menuIsOpen
+        menuPlacement="auto"
         value={selected}
         onChange={handleChange}
         options={options}

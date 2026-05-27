@@ -99,11 +99,17 @@ export default function CountyEditorPage({ county, onBack }) {
         },
         {
             colId: 'shapefile_pcts', headerName: 'Shapefile Pct(s)', flex: 1.5,
-            editable: p => !isExcluded(p.data),
+            editable: true,
             cellEditor: ShapefilePctEditor, cellEditorPopup: true,
             valueGetter: p => effectivePcts(p.data),
             valueSetter: p => {
-                p.data.override = (p.newValue || []).length ? p.newValue.join('|') : null
+                const pcts = p.newValue || []
+                p.data.override = pcts.length ? pcts.join('|') : null
+                // Auto-clear skip/absentee when user assigns shapefile PCTs
+                if (pcts.length > 0 && isExcluded(p.data)) {
+                    p.data.skip = false
+                    p.data.absentee = false
+                }
                 return true
             },
             cellRenderer: p => {
