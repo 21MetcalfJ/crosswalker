@@ -1,13 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AgGridReact } from 'ag-grid-react'
-import { AllCommunityModule, ModuleRegistry } from 'ag-grid-community'
 import 'ag-grid-community/styles/ag-grid.css'
 import 'ag-grid-community/styles/ag-theme-alpine.css'
 import ShapefilePctEditor from '../components/ShapefilePctEditor.jsx'
 import { getCounty, saveCounty, finalizeCounty } from '../api.js'
-
-// Register all community modules for AG Grid v35
-ModuleRegistry.registerModules([AllCommunityModule])
 
 const METHOD_BG = {
     exact_uid: '#d4edda', exact_pct: '#d4edda',
