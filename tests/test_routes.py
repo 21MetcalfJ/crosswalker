@@ -63,7 +63,7 @@ def _make_shapefile_zip():
 
 
 def test_full_flow(client):
-    """Upload → configure → crosswalk → results → export."""
+    """Upload → configure → crosswalk/run → counties → county/{name} → export."""
     # 1. Upload shapefile
     shp_zip = _make_shapefile_zip()
     resp = client.post(
@@ -92,19 +92,125 @@ def test_full_flow(client):
     })
     assert resp.status_code == 200
 
-    # 4. Run crosswalk
+    # 4. Run crosswalk — new response shape
     resp = client.post("/api/crosswalk/run")
     assert resp.status_code == 200
     data = resp.json()
-    assert data["matched"] >= 2  # Alpha and Beta should match
+    assert "total_counties" in data
+    assert "total_precincts" in data
+    assert data["total_counties"] == 1           # no county columns → "ALL"
+    assert data["total_precincts"] == 3          # Alpha, Beta, Delta
 
-    # 5. Get results
-    resp = client.get("/api/crosswalk/results")
+    # 5. GET /api/counties — county summary
+    resp = client.get("/api/counties")
     assert resp.status_code == 200
-    rows = resp.json()["rows"]
-    assert len(rows) == 3
+    counties = resp.json()["counties"]
+    assert len(counties) == 1
+    summary = counties[0]
+    assert summary["county"] == "ALL"
+    assert summary["precincts"] == 3
+    assert summary["status"] in ("red", "yellow", "green")
+    assert "orphan_count" in summary
+    assert "finalized" in summary
 
-    # 6. Export
+    # 6. GET /api/county/{name}
+    resp = client.get("/api/county/ALL")
+    assert resp.status_code == 200
+    county_data = resp.json()
+    assert "rows" in county_data
+    assert "shapefile_pcts" in county_data
+    assert len(county_data["rows"]) == 3
+
+    # Check row shape
+    row = county_data["rows"][0]
+    for field in ("precinct_sos", "pct_matched", "match_method", "confidence",
+                  "override", "skip", "absentee", "fuzzy_candidate_2", "fuzzy_candidate_3"):
+        assert field in row, f"Missing field: {field}"
+
+    # 7. POST /api/county/{name} — save edited rows (set an override)
+    rows = county_data["rows"]
+    rows[0]["override"] = "Alpha"
+    resp = client.post("/api/county/ALL", json={"rows": rows})
+    assert resp.status_code == 200
+    assert resp.json()["rows_saved"] == 3
+
+    # 8. POST /api/county/{name}/finalize
+    resp = client.post("/api/county/ALL/finalize")
+    assert resp.status_code == 200
+    assert resp.json()["finalized"] is True
+
+    # Toggle back
+    resp = client.post("/api/county/ALL/finalize")
+    assert resp.status_code == 200
+    assert resp.json()["finalized"] is False
+
+    # 9. Export
     resp = client.post("/api/export")
     assert resp.status_code == 200
     assert len(resp.content) > 0  # Should get a binary GPKG file
+
+
+def test_full_flow_with_counties(client):
+    """Test per-county matching when county columns are configured."""
+    # Build a shapefile with two counties
+    gdf = gpd.GeoDataFrame(
+        {
+            "PCT": ["Alpha", "Beta", "Gamma", "Delta"],
+            "COUNTY": ["ADAMS", "ADAMS", "BAKER", "BAKER"],
+        },
+        geometry=[box(0, 0, 1, 1), box(1, 0, 2, 1), box(2, 0, 3, 1), box(3, 0, 4, 1)],
+        crs="EPSG:4326",
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+        shp_path = Path(tmpdir) / "test.shp"
+        gdf.to_file(shp_path)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for f in Path(tmpdir).glob("test.*"):
+                zf.write(f, f.name)
+        shp_zip = buf.getvalue()
+
+    resp = client.post(
+        "/api/upload/shapefile",
+        files={"file": ("test.zip", shp_zip, "application/zip")},
+    )
+    assert resp.status_code == 200
+
+    csv_bytes = _make_csv_bytes([
+        {"precinct": "Alpha", "county": "Adams", "votes_dem": 100},
+        {"precinct": "Beta",  "county": "Adams", "votes_dem": 200},
+        {"precinct": "Gamma", "county": "Baker", "votes_dem": 50},
+        {"precinct": "Delta", "county": "Baker", "votes_dem": 75},
+    ])
+    resp = client.post(
+        "/api/upload/csv",
+        files={"file": ("results.csv", csv_bytes, "text/csv")},
+    )
+    assert resp.status_code == 200
+
+    resp = client.post("/api/configure", json={
+        "shapefile_pct_col": "PCT",
+        "shapefile_county_col": "COUNTY",
+        "csv_precinct_col": "precinct",
+        "csv_county_col": "county",
+        "results_cols": ["votes_dem"],
+    })
+    assert resp.status_code == 200
+
+    resp = client.post("/api/crosswalk/run")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["total_counties"] == 2
+    assert data["total_precincts"] == 4
+
+    resp = client.get("/api/counties")
+    assert resp.status_code == 200
+    counties = resp.json()["counties"]
+    assert len(counties) == 2
+    county_names = {c["county"] for c in counties}
+    assert "ADAMS" in county_names
+    assert "BAKER" in county_names
+
+    # Each county should have 2 precincts
+    for c in counties:
+        assert c["precincts"] == 2

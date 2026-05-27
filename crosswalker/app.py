@@ -9,7 +9,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.staticfiles import StaticFiles
 
 from crosswalker.session import SessionStore
-from crosswalker.routes import upload, configure, crosswalk, review, export
+from crosswalker.routes import upload, configure, crosswalk, counties, export
 
 app = FastAPI(title="Crosswalker")
 
@@ -38,7 +38,7 @@ async def session_middleware(request: Request, call_next):
 app.include_router(upload.router, prefix="/api")
 app.include_router(configure.router, prefix="/api")
 app.include_router(crosswalk.router, prefix="/api")
-app.include_router(review.router, prefix="/api")
+app.include_router(counties.router, prefix="/api")
 app.include_router(export.router, prefix="/api")
 
 # --- Static files (frontend) ---
