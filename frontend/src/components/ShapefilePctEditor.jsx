@@ -1,6 +1,18 @@
 // frontend/src/components/ShapefilePctEditor.jsx
-import { forwardRef, useCallback, useImperativeHandle, useMemo, useState } from 'react'
-import Select from 'react-select'
+import { forwardRef, useCallback, useImperativeHandle, useMemo, useRef, useState } from 'react'
+import Select, { components } from 'react-select'
+
+// Custom MenuList that has tabIndex so AG Grid's focusout handler
+// doesn't kill the editor (AG Grid checks getTabIndex on relatedTarget
+// and immediately stops editing if it returns null — before it ever
+// checks for popup classes).
+function TabbableMenuList(props) {
+  return (
+    <div tabIndex={-1}>
+      <components.MenuList {...props} />
+    </div>
+  )
+}
 
 const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
   { value, context },
@@ -8,6 +20,10 @@ const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
 ) {
   const initial = (value || []).map(v => ({ value: v, label: v }))
   const [selected, setSelected] = useState(initial)
+  // Ref tracks the latest selection synchronously so getValue() never
+  // returns stale data (React 18 batches state updates but AG Grid
+  // calls getValue() synchronously when the editor closes).
+  const selectedRef = useRef(initial)
 
   const assignedSet = useMemo(
     () => new Set(context.assignedShapefilePcts || []),
@@ -29,6 +45,12 @@ const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
     return [...orphans, ...rest].map(p => ({ value: p, label: p }))
   }, [context.allShapefilePcts, context.assignedShapefilePcts, selected])
 
+  const handleChange = useCallback((newSelected) => {
+    const val = newSelected || []
+    selectedRef.current = val
+    setSelected(val)
+  }, [])
+
   const formatOptionLabel = useCallback((opt) => {
     const assignedElsewhere = assignedSet.has(opt.value) && !selectedSet.has(opt.value)
     return (
@@ -42,7 +64,7 @@ const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
   }, [assignedSet, selectedSet])
 
   useImperativeHandle(ref, () => ({
-    getValue:            () => selected.map(s => s.value),
+    getValue:            () => selectedRef.current.map(s => s.value),
     isCancelBeforeStart: () => false,
     isCancelAfterEnd:    () => false,
   }))
@@ -54,9 +76,10 @@ const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
         autoFocus
         menuIsOpen
         value={selected}
-        onChange={setSelected}
+        onChange={handleChange}
         options={options}
         formatOptionLabel={formatOptionLabel}
+        components={{ MenuList: TabbableMenuList }}
         menuPortalTarget={document.body}
         styles={{ menuPortal: base => ({ ...base, zIndex: 9999 }) }}
       />
