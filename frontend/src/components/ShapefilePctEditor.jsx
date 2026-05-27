@@ -58,6 +58,7 @@ const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
                 formatOptionLabel={formatOptionLabel}
                 menuPortalTarget={document.body}
                 styles={{ menuPortal: base => ({ ...base, zIndex: 9999 }) }}
+                classNames={{ menuPortal: () => 'ag-custom-component-popup' }}
             />
         </div>
     )
