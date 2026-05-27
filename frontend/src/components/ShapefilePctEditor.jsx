@@ -1,4 +1,4 @@
-import { forwardRef, useImperativeHandle, useMemo, useState } from 'react'
+import { forwardRef, useCallback, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import Select from 'react-select'
 
 const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
@@ -7,6 +7,10 @@ const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
 ) {
     const initial = (value || []).map(v => ({ value: v, label: v }))
     const [selected, setSelected] = useState(initial)
+    // Ref tracks the latest selection synchronously so getValue() never
+    // returns stale data — React 18 batches state updates but AG Grid
+    // calls getValue() synchronously when the editor closes.
+    const selectedRef = useRef(initial)
 
     const assignedSet = useMemo(
         () => new Set(context.assignedShapefilePcts || []),
@@ -28,6 +32,12 @@ const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
         return [...orphans, ...rest].map(p => ({ value: p, label: p }))
     }, [context.allShapefilePcts, context.assignedShapefilePcts, selected])
 
+    const handleChange = useCallback((newSelected) => {
+        const val = newSelected || []
+        selectedRef.current = val
+        setSelected(val)
+    }, [])
+
     const formatOptionLabel = (opt) => {
         const assignedElsewhere = assignedSet.has(opt.value) && !selectedSet.has(opt.value)
         return (
@@ -41,24 +51,28 @@ const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
     }
 
     useImperativeHandle(ref, () => ({
-        getValue: () => selected.map(s => s.value),
+        getValue: () => selectedRef.current.map(s => s.value),
         isCancelBeforeStart: () => false,
         isCancelAfterEnd: () => false,
     }))
 
     return (
-        <div style={{ width: 320, zIndex: 9999, position: 'relative' }}>
+        <div
+            className="ag-custom-component-popup"
+            style={{ width: 320, position: 'relative' }}
+        >
             <Select
                 isMulti
                 autoFocus
                 menuIsOpen
                 value={selected}
-                onChange={setSelected}
+                onChange={handleChange}
                 options={options}
                 formatOptionLabel={formatOptionLabel}
-                menuPortalTarget={document.body}
-                styles={{ menuPortal: base => ({ ...base, zIndex: 9999 }) }}
-                classNames={{ menuPortal: () => 'ag-custom-component-popup' }}
+                styles={{
+                    menu: base => ({ ...base, position: 'relative' }),
+                    menuList: base => ({ ...base, maxHeight: 250 }),
+                }}
             />
         </div>
     )
