@@ -43,6 +43,6 @@ app.include_router(export.router, prefix="/api")
 
 # --- Static files (frontend) ---
 
-_FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+_FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend_dist"
 if _FRONTEND_DIR.is_dir():
     app.mount("/", StaticFiles(directory=str(_FRONTEND_DIR), html=True), name="frontend")
