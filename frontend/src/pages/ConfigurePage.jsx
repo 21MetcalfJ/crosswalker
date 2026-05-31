@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { autoDetect } from '../api.js'
+import { autoDetect, configure as apiConfigure } from '../api.js'
 
 export default function ConfigurePage({ shapefileColumns, csvColumns, onBack, onRun }) {
     const [shpPct, setShpPct] = useState('')
@@ -8,11 +8,17 @@ export default function ConfigurePage({ shapefileColumns, csvColumns, onBack, on
     const [csvPct, setCsvPct] = useState('')
     const [csvCounty, setCsvCounty] = useState('')
     const [resultsCols, setResultsCols] = useState([])
+    const [warnings, setWarnings] = useState([])
+    const [error, setError] = useState(null)
 
     useEffect(() => {
         autoDetect().then(data => {
             if (data.shapefile_pct_candidates?.length) setShpPct(data.shapefile_pct_candidates[0])
+            if (data.shapefile_county_candidates?.length) setShpCounty(data.shapefile_county_candidates[0])
+            if (data.shapefile_fips_candidates?.length) setShpFips(data.shapefile_fips_candidates[0])
             if (data.csv_precinct_candidates?.length) setCsvPct(data.csv_precinct_candidates[0])
+            if (data.csv_county_candidates?.length) setCsvCounty(data.csv_county_candidates[0])
+            if (data.csv_results_candidates?.length) setResultsCols(data.csv_results_candidates)
         }).catch(() => {})
     }, [])
 
@@ -22,15 +28,26 @@ export default function ConfigurePage({ shapefileColumns, csvColumns, onBack, on
         )
     }
 
-    function handleRun() {
-        onRun({
+    async function handleRun() {
+        setError(null)
+        setWarnings([])
+        const config = {
             shapefile_pct_col: shpPct,
             shapefile_county_col: shpCounty || null,
             shapefile_fips_col: shpFips || null,
             csv_precinct_col: csvPct,
             csv_county_col: csvCounty || null,
             results_cols: resultsCols,
-        })
+        }
+        try {
+            const result = await apiConfigure(config)
+            if (result.warnings?.length) {
+                setWarnings(result.warnings)
+            }
+            onRun(config)
+        } catch (err) {
+            setError(err.message)
+        }
     }
 
     return (
@@ -39,12 +56,25 @@ export default function ConfigurePage({ shapefileColumns, csvColumns, onBack, on
                 &larr; Back
             </button>
             <h2 style={{ marginBottom: 24 }}>Configure Columns</h2>
+
+            {warnings.map((w, i) => (
+                <div key={i} style={{ background: '#fff8f0', border: '1px solid #ffe0b2', borderRadius: 4, padding: '10px 14px', marginBottom: 12, fontSize: 13, color: '#e65100' }}>
+                    {'⚠️'} {w}
+                </div>
+            ))}
+            {error && (
+                <div style={{ background: '#fdd', border: '1px solid #e88', borderRadius: 4, padding: '10px 14px', marginBottom: 12, fontSize: 13, color: '#a00' }}>
+                    {error}
+                </div>
+            )}
+
             <div style={{ display: 'flex', gap: 32, flexWrap: 'wrap', marginBottom: 24 }}>
                 <div style={{ flex: 1, minWidth: 280 }}>
                     <h3 style={{ fontSize: 16, marginBottom: 12 }}>Shapefile</h3>
                     <label style={{ display: 'block', fontSize: 13, color: '#555', marginBottom: 10 }}>
-                        Precinct column
+                        Precinct column *
                         <select value={shpPct} onChange={e => setShpPct(e.target.value)} style={selectStyle}>
+                            <option value="">— select —</option>
                             {shapefileColumns.map(c => <option key={c} value={c}>{c}</option>)}
                         </select>
                     </label>
@@ -66,8 +96,9 @@ export default function ConfigurePage({ shapefileColumns, csvColumns, onBack, on
                 <div style={{ flex: 1, minWidth: 280 }}>
                     <h3 style={{ fontSize: 16, marginBottom: 12 }}>CSV</h3>
                     <label style={{ display: 'block', fontSize: 13, color: '#555', marginBottom: 10 }}>
-                        Precinct column
+                        Precinct column *
                         <select value={csvPct} onChange={e => setCsvPct(e.target.value)} style={selectStyle}>
+                            <option value="">— select —</option>
                             {csvColumns.map(c => <option key={c} value={c}>{c}</option>)}
                         </select>
                     </label>

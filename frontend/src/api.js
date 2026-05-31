@@ -55,8 +55,20 @@ export async function finalizeCounty(name) {
     }))
 }
 
-export async function exportGpkg() {
-    const resp = await fetch(`${BASE}/export`, { method: 'POST' })
+export async function getAbsenteePreview() {
+    return _json(await fetch(`${BASE}/export/absentee-preview`))
+}
+
+export async function exportGpkg(absenteeBuckets = null) {
+    const body = {}
+    if (absenteeBuckets) {
+        body.absentee_buckets = absenteeBuckets
+    }
+    const resp = await fetch(`${BASE}/export`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+    })
     if (!resp.ok) {
         let detail = resp.statusText
         try { detail = (await resp.json()).detail ?? resp.statusText } catch {}

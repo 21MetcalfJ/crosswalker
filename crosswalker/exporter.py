@@ -1,4 +1,4 @@
-"""GPKG export — joins geometry with CSV results, consolidating shared PCTs."""
+"""GPKG export — keyed by reporting unit, with shapefile consolidation info."""
 
 from __future__ import annotations
 
@@ -17,87 +17,232 @@ def export_gpkg(
     results_cols: list[str],
     shapefile_pct_col: str,
     output_path: Path | str,
+    shapefile_county_col: str | None = None,
+    csv_county_col: str | None = None,
+    absentee_alloc: pd.DataFrame | None = None,
 ) -> Path:
-    """Export a GeoPackage keyed by shapefile PCT with summed results.
+    """Export a GeoPackage keyed by reporting unit.
 
-    When multiple reporting precincts map to the same shapefile PCT,
-    their results are summed into one row.  When one reporting precinct
-    maps to multiple shapefile PCTs (pipe-separated), the geometry is
-    unary_union'd and results are kept as-is.
+    Each row in the output represents one reporting precinct from the
+    election results file.  The ``precinct`` and ``unique_id`` columns
+    use the reporting-unit name so that future crosswalks can join
+    additional data easily.
 
-    Parameters
-    ----------
-    crosswalk : DataFrame
-        Columns: precinct_report, pct_matched, manual_match.
-    shapefile_gdf : GeoDataFrame
-        Original shapefile with geometry.
-    csv_df : DataFrame
-        Election results.
-    csv_precinct_col : str
-        Precinct column in csv_df.
-    results_cols : list[str]
-        Result columns to include from csv_df.
-    shapefile_pct_col : str
-        Precinct column in shapefile_gdf.
-    output_path : Path
-        Where to write the .gpkg file.
+    The ``base_pcts`` column records which shapefile PCT(s) were
+    matched to each reporting unit.  For consolidations (one report
+    precinct matched to multiple shapefile PCTs) the value is
+    pipe-separated and the geometry is the union.
+
+    Shapefile PCTs that were not claimed by any reporting unit are
+    included as orphans with zero results — ``base_pcts`` and
+    ``precinct`` both equal the shapefile PCT name.
+
+    When ``shapefile_county_col`` is provided the geometry lookup uses
+    compound ``(county, pct)`` keys so that duplicate PCT names across
+    counties (e.g. "Town Hall" in ten towns) resolve correctly.
+
+    The crosswalk DataFrame must have columns:
+        precinct_report, pct_matched, manual_match
+    and optionally ``county`` (normalised upper-case).
     """
     output_path = Path(output_path)
 
-    # 1. Compute effective shapefile PCT for each crosswalk row
+    # --- 1. Effective match per crosswalk row --------------------------------
     xw = crosswalk.copy()
     manual = xw["manual_match"].fillna("").str.strip()
     matched = xw["pct_matched"].fillna("").str.strip()
     xw["effective_pct"] = manual.where(manual != "", matched)
 
-    # Drop rows with no effective match
-    xw = xw[xw["effective_pct"] != ""].copy()
+    has_county = "county" in xw.columns
+    use_compound_key = has_county and shapefile_county_col is not None
 
-    # 2. Prepare CSV results keyed by precinct_report
+    # Keep only rows that actually matched something
+    xw_matched = xw[xw["effective_pct"] != ""].copy()
+
+    # base_pcts = the shapefile PCT(s) matched to this reporting unit
+    xw_matched["base_pcts"] = xw_matched["effective_pct"]
+
+    # --- 2. CSV results keyed by precinct_report (+ county when available) ---
+    county_aware_csv = has_county and csv_county_col and csv_county_col in csv_df.columns
     keep_cols = [csv_precinct_col] + [c for c in results_cols if c in csv_df.columns]
+    if county_aware_csv:
+        keep_cols = [csv_county_col] + keep_cols
     results = csv_df[keep_cols].copy()
     results = results.rename(columns={csv_precinct_col: "precinct_report"})
-
-    # Sum if multiple CSV rows per reporting precinct (long-format data)
+    if county_aware_csv:
+        results = results.rename(columns={csv_county_col: "county"})
+        results["county"] = results["county"].astype(str).str.strip().str.upper()
     num_cols = [c for c in results_cols if c in results.columns]
     if num_cols:
-        results = results.groupby("precinct_report", as_index=False)[num_cols].sum()
+        results[num_cols] = results[num_cols].apply(pd.to_numeric, errors="coerce").fillna(0)
+        csv_group = ["county", "precinct_report"] if county_aware_csv else ["precinct_report"]
+        results = results.groupby(csv_group, as_index=False)[num_cols].sum()
 
-    # 3. Join results to crosswalk rows
-    merged = xw.merge(results, on="precinct_report", how="left")
+    # --- 3. Join results to crosswalk ----------------------------------------
+    merge_keys = ["county", "precinct_report"] if county_aware_csv else ["precinct_report"]
+    merged = xw_matched.merge(results, on=merge_keys, how="left")
 
-    # 4. Group by effective shapefile PCT — sum results across reporting precincts
-    agg = {col: "sum" for col in num_cols if col in merged.columns}
+    # --- 4. Group by reporting precinct — keep base_pcts ---------------------
+    group_keys = ["county", "precinct_report"] if has_county else ["precinct_report"]
+    agg: dict = {col: "sum" for col in num_cols if col in merged.columns}
+    agg["base_pcts"] = "first"  # each precinct_report has one effective_pct
     if agg:
-        grouped = merged.groupby("effective_pct", as_index=False).agg(agg)
+        grouped = merged.groupby(group_keys, as_index=False).agg(agg)
     else:
-        grouped = merged[["effective_pct"]].drop_duplicates().reset_index(drop=True)
+        grouped = merged[group_keys + ["base_pcts"]].drop_duplicates().reset_index(drop=True)
 
-    # 5. Build geometry: shapefile PCT name → geometry lookup
-    pct_to_geom: dict[str, object] = {}
-    for _, row in shapefile_gdf.iterrows():
-        key = str(row[shapefile_pct_col]).strip()
-        pct_to_geom[key] = row.geometry
+    # --- 4b. Add absentee proportional allocations ----------------------------
+    # The allocation DF is keyed by (county, precinct_report) — same as our
+    # grouped DF — because the route renamed effective_pct → precinct_report.
+    if absentee_alloc is not None and not absentee_alloc.empty:
+        alloc_keys = [k for k in group_keys if k in absentee_alloc.columns]
+        if alloc_keys:
+            alloc_cols = [c for c in num_cols if c in absentee_alloc.columns]
+            grouped = grouped.merge(
+                absentee_alloc[alloc_keys + alloc_cols],
+                on=alloc_keys, how="left", suffixes=("", "_abs"),
+            )
+            for col in alloc_cols:
+                abs_col = f"{col}_abs"
+                if abs_col in grouped.columns:
+                    grouped[col] = grouped[col].fillna(0) + grouped[abs_col].fillna(0)
+                    grouped = grouped.drop(columns=[abs_col])
 
-    geometries = []
-    for eff in grouped["effective_pct"]:
-        pcts = [p.strip() for p in eff.split("|") if p.strip()]
-        geoms = [pct_to_geom[p] for p in pcts if p in pct_to_geom]
-        if not geoms:
-            geometries.append(None)
-        elif len(geoms) == 1:
-            geometries.append(geoms[0])
-        else:
-            geometries.append(unary_union(geoms))
+    # --- 5. Build geometry (from base_pcts, not precinct_report) -------------
+    if use_compound_key:
+        # Compound key: (COUNTY, pct) → geometry.
+        # Handles duplicate PCT names across counties (e.g. "Town Hall" × 10).
+        # Some shapefiles contain duplicate rows for the same key (e.g. a
+        # real polygon plus tiny slivers from topological cleanup).
+        # Accumulate all geometries per key and union them.
+        _geom_lists: dict[tuple[str, str], list] = {}
+        for _, row in shapefile_gdf.iterrows():
+            cty = str(row[shapefile_county_col]).strip().upper()
+            pct = str(row[shapefile_pct_col]).strip()
+            _geom_lists.setdefault((cty, pct), []).append(row.geometry)
+        pct_to_geom: dict[tuple[str, str], object] = {
+            k: unary_union(gs) if len(gs) > 1 else gs[0]
+            for k, gs in _geom_lists.items()
+        }
+
+        geometries = []
+        for _, grow in grouped.iterrows():
+            county = str(grow["county"]).strip().upper()
+            base = grow["base_pcts"]
+            pcts = [p.strip() for p in base.split("|") if p.strip()]
+            geoms = [pct_to_geom[k] for k in ((county, p) for p in pcts) if k in pct_to_geom]
+            if not geoms:
+                geometries.append(None)
+            elif len(geoms) == 1:
+                geometries.append(geoms[0])
+            else:
+                geometries.append(unary_union(geoms))
+    else:
+        # Simple key: pct → geometry (no county disambiguation).
+        # Same sliver-safe accumulation as compound key path above.
+        _geom_lists_simple: dict[str, list] = {}
+        for _, row in shapefile_gdf.iterrows():
+            key = str(row[shapefile_pct_col]).strip()
+            _geom_lists_simple.setdefault(key, []).append(row.geometry)
+        pct_to_geom_simple: dict[str, object] = {
+            k: unary_union(gs) if len(gs) > 1 else gs[0]
+            for k, gs in _geom_lists_simple.items()
+        }
+
+        geometries = []
+        for base in grouped["base_pcts"]:
+            pcts = [p.strip() for p in base.split("|") if p.strip()]
+            geoms = [pct_to_geom_simple[p] for p in pcts if p in pct_to_geom_simple]
+            if not geoms:
+                geometries.append(None)
+            elif len(geoms) == 1:
+                geometries.append(geoms[0])
+            else:
+                geometries.append(unary_union(geoms))
 
     grouped = gpd.GeoDataFrame(grouped, geometry=geometries, crs=shapefile_gdf.crs)
 
-    # 6. Drop rows with no geometry (unresolved matches)
-    grouped = grouped[grouped.geometry.notna()].copy()
-    grouped = grouped.rename(columns={"effective_pct": "precinct"})
+    # Track which shapefile PCTs are consumed by a match.
+    if use_compound_key:
+        claimed_keys: set[tuple[str, str]] = set()
+        for _, grow in grouped.iterrows():
+            county = str(grow["county"]).strip().upper()
+            for p in grow["base_pcts"].split("|"):
+                p = p.strip()
+                if p:
+                    claimed_keys.add((county, p))
+    else:
+        claimed_pcts: set[str] = set()
+        for base in grouped["base_pcts"]:
+            for p in base.split("|"):
+                p = p.strip()
+                if p:
+                    claimed_pcts.add(p)
 
-    # 7. Write GPKG
+    # --- 6. Add orphan shapefile PCTs (not claimed by any match) -------------
+    # Orphans have no reporting unit — precinct and base_pcts are both the
+    # shapefile PCT name.
+    orphan_rows = []
+
+    if use_compound_key:
+        for key, geom in pct_to_geom.items():
+            if key not in claimed_keys:
+                cty, pct_name = key
+                row_dict: dict = {
+                    "precinct_report": pct_name,
+                    "base_pcts": pct_name,
+                    "county": cty,
+                }
+                for col in num_cols:
+                    row_dict[col] = 0
+                orphan_rows.append((row_dict, geom))
+    else:
+        for pct_name, geom in pct_to_geom_simple.items():
+            if pct_name not in claimed_pcts:
+                row_dict = {
+                    "precinct_report": pct_name,
+                    "base_pcts": pct_name,
+                }
+                for col in num_cols:
+                    row_dict[col] = 0
+                if has_county:
+                    county_map = crosswalk.attrs.get("orphan_county_map", {})
+                    row_dict["county"] = county_map.get(pct_name, "")
+                orphan_rows.append((row_dict, geom))
+
+    if orphan_rows:
+        orphan_df = pd.DataFrame([r for r, _ in orphan_rows])
+        # Use float NaN instead of None so concat doesn't trigger
+        # FutureWarning about all-NA columns.
+        for col in num_cols:
+            if col in orphan_df.columns:
+                orphan_df[col] = pd.to_numeric(orphan_df[col], errors="coerce")
+        orphan_geoms = [g for _, g in orphan_rows]
+        orphan_gdf = gpd.GeoDataFrame(orphan_df, geometry=orphan_geoms, crs=shapefile_gdf.crs)
+        grouped = pd.concat([grouped, orphan_gdf], ignore_index=True)
+
+    # --- 7. Final columns: precinct, county, unique_id, base_pcts, results, geometry
+    grouped = grouped.rename(columns={"precinct_report": "precinct"})
+
+    if has_county:
+        grouped["unique_id"] = grouped["county"].fillna("") + "-:-" + grouped["precinct"]
+    else:
+        grouped["unique_id"] = grouped["precinct"]
+
+    # Column order
+    lead_cols = ["unique_id"]
+    if has_county:
+        lead_cols.append("county")
+    lead_cols.extend(["precinct", "base_pcts"])
+    tail_cols = [c for c in num_cols if c in grouped.columns]
+    ordered = lead_cols + tail_cols + ["geometry"]
+    grouped = grouped[[c for c in ordered if c in grouped.columns]].copy()
+
+    # Drop fid if present (geopandas may carry it from the source shapefile)
+    grouped = grouped.drop(columns=["fid"], errors="ignore")
+
+    # --- 8. Write GPKG -------------------------------------------------------
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    grouped.to_file(output_path, driver="GPKG")
+    grouped.to_file(output_path, driver="GPKG", index=False)
 
     return output_path

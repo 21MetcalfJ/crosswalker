@@ -16,9 +16,10 @@ Two independent approaches are attempted:
 Match priority (first wins):
     1. exact_uid           2. exact_pct
     3. normalized_uid      4. normalized_pct
-    5. numeric_id          (single unambiguous numeric ID match, score 95)
-    6. fuzzy (best of UID / PCT approaches, score >= FUZZY_THRESHOLD)
-    7. none — flagged for manual entry
+    5. prefix_match        (one name is a word-prefix of the other, score 95)
+    6. numeric_id          (single unambiguous numeric ID match, score 95)
+    7. fuzzy (best of UID / PCT approaches, score >= FUZZY_THRESHOLD)
+    8. none — flagged for manual entry
 
 Normalization strips common geographic words, punctuation, leading zeros,
 and (importantly) a leading sequence-number prefix that some states prepend
@@ -56,12 +57,26 @@ CROSSWALK_COLUMNS = [
 ]
 
 _STRIP_WORDS_RE = re.compile(
-    r"\b(precinct|pct|ward|district|township|twp|no\.?|number|nb)\b",
+    r"\b(precinct|pct|prec|ward|district|township|twp|county|city|no\.?|number|nb)\b",
     re.IGNORECASE,
 )
 _LEADING_ZEROS_RE = re.compile(r"\b0+(\d)")
 
-_SEQ_PREFIX_RE = re.compile(r"^\d{1,2}\s+(?=\S)")
+_SEQ_PREFIX_RE = re.compile(r"^\d{1,3}(?:\s+(?=\S)|-(?=\w{3}))")
+
+_ORDINAL_RE = re.compile(r"(\d+)(?:st|nd|rd|th)\b", re.IGNORECASE)
+
+# Written ordinals/cardinals → digits (applied after lowercasing)
+_WRITTEN_ORDINALS: dict[str, str] = {
+    "first": "1", "second": "2", "third": "3", "fourth": "4", "fifth": "5",
+    "sixth": "6", "seventh": "7", "eighth": "8", "ninth": "9", "tenth": "10",
+    "eleventh": "11", "twelfth": "12", "thirteenth": "13", "fourteenth": "14",
+    "fifteenth": "15", "sixteenth": "16", "seventeenth": "17",
+    "eighteenth": "18", "nineteenth": "19", "twentieth": "20",
+}
+_WRITTEN_ORD_RE = re.compile(
+    r"\b(" + "|".join(_WRITTEN_ORDINALS.keys()) + r")\b",
+)
 
 _COMPASS_ABBR_RE = re.compile(
     r"(?<=\d)(northeast|northwest|southeast|southwest|ne|nw|se|sw|"
@@ -89,37 +104,71 @@ def _expand_compass(s: str) -> str:
 def _normalize_name(s: str) -> str:
     """Normalize a bare precinct name."""
     s = s.lower().strip()
-    s = _SEQ_PREFIX_RE.sub("", s)
-    s = _STRIP_WORDS_RE.sub(" ", s)
-    s = re.sub(r"(?<=\w)-(?=\w)", "", s)
-    s = re.sub(r"[^\w\s]", " ", s)
-    s = _expand_compass(s)
-    s = _LEADING_ZEROS_RE.sub(r"\1", s)
+    s = re.sub(r"\(.*?\)", " ", s)              # strip parenthetical content
+    s = _SEQ_PREFIX_RE.sub("", s)               # strip sequence prefix
+    s = _ORDINAL_RE.sub(r"\1", s)               # 1st→1, 2nd→2, 3rd→3
+    s = _WRITTEN_ORD_RE.sub(                    # First→1, Second→2, …
+        lambda m: _WRITTEN_ORDINALS[m.group(0)], s,
+    )
+    s = _STRIP_WORDS_RE.sub(" ", s)             # strip precinct/pct/ward/etc.
+    s = re.sub(r"\bw\s*(?=\d)", "", s)          # W+digit ward abbreviation
+    s = re.sub(r"-", " ", s)                    # hyphens → spaces
+    s = re.sub(r"[^\w\s]", " ", s)              # remaining non-word chars
+    s = _expand_compass(s)                      # compass expansion
+    s = re.sub(r"([a-z])(\d)", r"\1 \2", s)     # split letter-digit: cv01→cv 01
+    s = re.sub(r"(\d)([a-z])", r"\1 \2", s)     # split digit-letter: 10a→10 a
+    s = _LEADING_ZEROS_RE.sub(r"\1", s)         # strip leading zeros
     s = re.sub(r"\s+", " ", s).strip()
     return s
 
 
 def _extract_numeric_id(s: str) -> str | None:
-    """Extract a single numeric ID from a precinct name."""
+    """Extract a single numeric ID from a precinct name.
+
+    Returns a canonical numeric string only when the name is
+    essentially *just* a number (possibly decorated with a short
+    label like "P1" or "Precinct 1").  Names with long non-numeric
+    tokens (e.g. "EVANSDALE WARD 1") return ``None`` to avoid
+    false-positive matches.
+    """
     text = s.strip()
-    m = re.match(r"^0*(\d+)\s{2,}\S", text)
+    # Leading-number convention: extract the ID when the name starts with
+    # a number followed by a letter (building/location name).
+    # Matches "01  Grace Fellowship Church", "1 Tri-State Blind", "10 Westminster"
+    # but NOT "11 1-A" (next char after space is a digit, not a letter).
+    m = re.match(r"^0*(\d+)\s+([A-Za-z])", text)
     if m:
         return m.group(1)
     cleaned = re.sub(
-        r"\b(precinct|pct|prec|ward|district|twp|township|no\.?|number|nb|#)\b",
+        r"\b(precinct|pct|prec|ward|district|twp|township|county|city"
+        r"|no\.?|number|nb|#)\b",
         " ", text, flags=re.IGNORECASE,
     )
     cleaned = re.sub(r"\(.*?\)", " ", cleaned)
     cleaned = re.sub(r"[^\w\s]", " ", cleaned)
+    # Split letter-digit boundaries so "P1" → "P 1"
+    cleaned = re.sub(r"([a-zA-Z])(\d)", r"\1 \2", cleaned)
+    cleaned = re.sub(r"(\d)([a-zA-Z])", r"\1 \2", cleaned)
     cleaned = cleaned.strip()
-    numbers = re.findall(r"\b(\d+)\b", cleaned)
+    # After stripping labels, if the result leads with a number it's
+    # almost certainly the precinct ID.  Covers "Pct 1- Bellevue Center"
+    # → (strip "Pct") → "1  Bellevue Center" → first number is "1".
+    m = re.match(r"^0*(\d+)\b", cleaned)
+    if m:
+        return str(int(m.group(1)))
+    tokens = cleaned.split()
+    numbers = [t for t in tokens if re.fullmatch(r"\d+", t)]
+    non_numbers = [t for t in tokens if not re.fullmatch(r"\d+", t)]
     if not numbers:
+        return None
+    # Reject when there are long non-numeric tokens — prevents
+    # "EVANSDALE 1" from yielding numeric_id "1" but allows "P 1" → "1"
+    if len(non_numbers) > 1 or (non_numbers and len(non_numbers[0]) > 2):
         return None
     unique = set(str(int(n)) for n in numbers)
     if len(unique) == 1:
         return unique.pop()
-    first = str(int(numbers[0]))
-    return first if len(numbers) >= 2 and int(numbers[0]) != int(numbers[1]) else None
+    return None
 
 
 def _normalize_uid(s: str) -> str:
@@ -186,6 +235,26 @@ def _match_against_candidates(
         # 4. Normalized PCT
         if not row["pct_matched"] and norm_pct_rep in norm_to_orig:
             _fill(row, norm_to_orig[norm_pct_rep], fips, "normalized_pct", 100)
+
+        # 4.5. Prefix match — one normalized name starts the other
+        if not row["pct_matched"] and norm_pct_rep and len(norm_pct_rep) >= 3:
+            prefix_candidates: list[int] = []
+            for i, norm_cand in enumerate(norm_pct_list):
+                if not norm_cand or len(norm_cand) < 3:
+                    continue
+                shorter, longer = (
+                    (norm_pct_rep, norm_cand)
+                    if len(norm_pct_rep) <= len(norm_cand)
+                    else (norm_cand, norm_pct_rep)
+                )
+                if len(shorter) >= 4 and longer.startswith(shorter + " "):
+                    prefix_candidates.append(i)
+            if len(prefix_candidates) == 1:
+                _fill(
+                    row,
+                    candidate_values[prefix_candidates[0]],
+                    fips, "prefix_match", 95,
+                )
 
         # 5. Numeric ID
         if not row["pct_matched"] and numid_to_orig:

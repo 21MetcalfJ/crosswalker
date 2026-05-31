@@ -1,6 +1,11 @@
 """Tests for the precinct name matching engine."""
 
-from crosswalker.matcher import match_precincts, CROSSWALK_COLUMNS
+from crosswalker.matcher import (
+    match_precincts,
+    CROSSWALK_COLUMNS,
+    _normalize_name,
+    _extract_numeric_id,
+)
 
 
 def test_exact_match():
@@ -83,3 +88,135 @@ def test_sequence_prefix_strip():
     row = df.iloc[0]
     assert row["pct_matched"] == "1A"
     assert row["match_method"] in ("normalized_pct", "exact_pct")
+
+
+def test_hyphen_sequence_prefix_strip():
+    """CT-style: '1-Chesprocott - District 3-1' should match 'Chesprocott - District 3-1'."""
+    df = match_precincts(
+        ["1-Chesprocott - District 3-1"],
+        ["Chesprocott - District 3-1"],
+    )
+    row = df.iloc[0]
+    assert row["pct_matched"] == "Chesprocott - District 3-1"
+    assert row["match_method"] == "normalized_pct"
+
+
+# ---------------------------------------------------------------------------
+# Normalization unit tests
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_ordinals():
+    """1st Ward → 1, 2nd Precinct → 2."""
+    assert _normalize_name("1st Ward") == "1"
+    assert _normalize_name("2nd Precinct") == "2"
+    assert _normalize_name("3rd District") == "3"
+    assert _normalize_name("10th Ward") == "10"
+
+
+def test_normalize_ward_abbreviation():
+    """W1, W 2, w3 → stripped to bare number."""
+    assert _normalize_name("W1") == "1"
+    assert _normalize_name("W 2") == "2"
+    assert _normalize_name("w3") == "3"
+
+
+def test_normalize_parenthetical():
+    """(AG) Allens Grove → allens grove."""
+    assert _normalize_name("(AG) Allens Grove") == "allens grove"
+
+
+def test_normalize_letter_digit_split():
+    """CV01 → cv 1, 10A → 10 a."""
+    assert _normalize_name("CV01") == "cv 1"
+    assert _normalize_name("10A") == "10 a"
+
+
+def test_normalize_hyphen_to_space():
+    """Hyphens become spaces, not concatenation."""
+    assert _normalize_name("GRAND RIVER-MONROE") == "grand river monroe"
+
+
+# ---------------------------------------------------------------------------
+# Numeric ID extraction — tightened
+# ---------------------------------------------------------------------------
+
+
+def test_numid_double_space():
+    assert _extract_numeric_id("01  Grace Fellowship Church") == "1"
+
+
+def test_numid_simple_precinct():
+    assert _extract_numeric_id("Precinct 1") == "1"
+
+
+def test_numid_rejects_long_name():
+    """Names with long non-numeric tokens should NOT yield a numeric ID."""
+    assert _extract_numeric_id("EVANSDALE WARD 1") is None
+    assert _extract_numeric_id("Grace Fellowship Church 3") is None
+
+
+def test_numid_allows_short_label():
+    """Short labels like P1 should still work."""
+    assert _extract_numeric_id("P1") == "1"
+    assert _extract_numeric_id("P 1") == "1"
+
+
+# ---------------------------------------------------------------------------
+# Prefix match
+# ---------------------------------------------------------------------------
+
+
+def test_prefix_match_short_to_long():
+    """Report 'ALLEMAN' should match shapefile 'ALLEMAN 1' via prefix."""
+    df = match_precincts(["ALLEMAN"], ["ALLEMAN 1", "BELMOND 1"])
+    row = df.iloc[0]
+    assert row["pct_matched"] == "ALLEMAN 1"
+    assert row["match_method"] == "prefix_match"
+    assert row["confidence"] == 95
+
+
+def test_prefix_match_long_to_short():
+    """Report 'AUBURN PCT 8' should match shapefile 'Auburn' via prefix."""
+    df = match_precincts(["AUBURN PCT 8"], ["Auburn", "Baker"])
+    row = df.iloc[0]
+    assert row["pct_matched"] == "Auburn"
+    assert row["match_method"] == "prefix_match"
+    assert row["confidence"] == 95
+
+
+def test_prefix_match_requires_unique():
+    """Prefix match should NOT fire when multiple candidates match."""
+    df = match_precincts(
+        ["ALLEMAN"],
+        ["ALLEMAN 1", "ALLEMAN 2", "BELMOND 1"],
+    )
+    row = df.iloc[0]
+    # Should NOT be prefix_match (ambiguous — both ALLEMAN 1 and ALLEMAN 2)
+    assert row["match_method"] != "prefix_match"
+
+
+def test_prefix_match_low_coverage():
+    """Prefix match should work even when report name is much longer."""
+    df = match_precincts(
+        ["Goshen/City of Atalissa"],
+        ["GOSHEN", "LAKE", "MOSCOW"],
+    )
+    row = df.iloc[0]
+    assert row["pct_matched"] == "GOSHEN"
+    assert row["match_method"] == "prefix_match"
+
+
+def test_written_ordinal_normalization():
+    """'Muscatine First' should match 'MUSCATINE 1'."""
+    df = match_precincts(
+        ["Muscatine First", "Muscatine Tenth"],
+        ["MUSCATINE 1", "MUSCATINE 10", "MUSCATINE 2"],
+    )
+    row1 = df[df["precinct_report"] == "Muscatine First"].iloc[0]
+    assert row1["pct_matched"] == "MUSCATINE 1"
+    assert row1["match_method"] == "normalized_pct"
+
+    row10 = df[df["precinct_report"] == "Muscatine Tenth"].iloc[0]
+    assert row10["pct_matched"] == "MUSCATINE 10"
+    assert row10["match_method"] == "normalized_pct"

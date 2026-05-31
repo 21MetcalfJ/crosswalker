@@ -214,3 +214,65 @@ def test_full_flow_with_counties(client):
     # Each county should have 2 precincts
     for c in counties:
         assert c["precincts"] == 2
+
+
+def test_csv_leading_zeros_preserved(client):
+    """CSV columns with leading-zero values (e.g. county FIPS '007')
+    must be kept as strings, not coerced to integers."""
+    csv_bytes = _make_csv_bytes([
+        {"precinct": "001", "county": "007", "votes": 100},
+        {"precinct": "002", "county": "007", "votes": 200},
+        {"precinct": "010", "county": "013", "votes": 50},
+    ])
+    resp = client.post(
+        "/api/upload/csv",
+        files={"file": ("test.csv", csv_bytes, "text/csv")},
+    )
+    assert resp.status_code == 200
+
+    # Verify session state via the crosswalk route — need a shapefile first
+    gdf = gpd.GeoDataFrame(
+        {"PCT": ["001", "002", "010"], "CTY": ["007", "007", "013"]},
+        geometry=[box(0, 0, 1, 1), box(1, 0, 2, 1), box(2, 0, 3, 1)],
+        crs="EPSG:4326",
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+        shp_path = Path(tmpdir) / "test.shp"
+        gdf.to_file(shp_path)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for f in Path(tmpdir).glob("test.*"):
+                zf.write(f, f.name)
+        shp_zip = buf.getvalue()
+
+    resp = client.post(
+        "/api/upload/shapefile",
+        files={"file": ("test.zip", shp_zip, "application/zip")},
+    )
+    assert resp.status_code == 200
+
+    resp = client.post("/api/configure", json={
+        "shapefile_pct_col": "PCT",
+        "shapefile_county_col": "CTY",
+        "csv_precinct_col": "precinct",
+        "csv_county_col": "county",
+        "results_cols": ["votes"],
+    })
+    assert resp.status_code == 200
+
+    resp = client.post("/api/crosswalk/run")
+    assert resp.status_code == 200
+    data = resp.json()
+    # Two counties: "007" and "013"
+    assert data["total_counties"] == 2
+    assert data["total_precincts"] == 3
+
+    resp = client.get("/api/counties")
+    counties = {c["county"]: c for c in resp.json()["counties"]}
+    # County keys must be "007" and "013", not "7" and "13"
+    assert "007" in counties, f"Expected '007', got {list(counties.keys())}"
+    assert "013" in counties, f"Expected '013', got {list(counties.keys())}"
+
+    # Verify matching works — precincts should match exactly
+    for c in counties.values():
+        assert c["unmatched"] == 0, f"County {c['county']} has unmatched precincts"

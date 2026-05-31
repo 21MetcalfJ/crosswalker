@@ -4,7 +4,7 @@ import ConfigurePage from './pages/ConfigurePage.jsx'
 import CountySummaryPage from './pages/CountySummaryPage.jsx'
 import CountyEditorPage from './pages/CountyEditorPage.jsx'
 import ExportPage from './pages/ExportPage.jsx'
-import { configure, runCrosswalk } from './api.js'
+import { runCrosswalk } from './api.js'
 
 export default function App() {
     const [step, setStep] = useState('upload')
@@ -30,8 +30,7 @@ export default function App() {
                 shapefileColumns={shapefileInfo?.columns || []}
                 csvColumns={csvInfo?.columns || []}
                 onBack={() => setStep('upload')}
-                onRun={async (config) => {
-                    await configure(config)
+                onRun={async () => {
                     setStep('running')
                     try {
                         await runCrosswalk()

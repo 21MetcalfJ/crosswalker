@@ -49,8 +49,8 @@ export default function UploadPage({ onShapefileUploaded, onCsvUploaded, shapefi
 
             <div style={{ display: 'flex', gap: 20, marginBottom: 24, flexWrap: 'wrap' }}>
                 <UploadBox
-                    label="Shapefile (.zip or .shp)"
-                    accept=".zip,.shp"
+                    label="Geodata (.shp, .zip, .geojson, .gpkg)"
+                    accept=".zip,.shp,.geojson,.json,.gpkg"
                     onUpload={async (fd) => {
                         const data = await uploadShapefile(fd)
                         onShapefileUploaded(data)
