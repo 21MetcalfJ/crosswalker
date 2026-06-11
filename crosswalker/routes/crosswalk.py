@@ -9,6 +9,11 @@ from crosswalker.matcher import match_precincts
 router = APIRouter()
 
 
+def _normalize_county_key(s: str) -> str:
+    """Normalize a county name for matching: upper, strip, & → AND."""
+    return s.upper().strip().replace("&", "AND").replace("  ", " ")
+
+
 def _row_from_matcher(record: dict) -> dict:
     """Convert a matcher DataFrame record to a session county row."""
     method = record.get("match_method") or "none"
@@ -61,23 +66,36 @@ def run_crosswalk(request: Request):
         # Per-county matching
         csv_df = csv_df.copy()
         gdf = gdf.copy()
-        csv_df["_county_key"] = csv_df[county_col_csv].astype(str).str.upper().str.strip()
-        gdf["_county_key"] = gdf[county_col_shp].astype(str).str.upper().str.strip()
+        csv_df["_county_key"] = csv_df[county_col_csv].astype(str).apply(_normalize_county_key)
+        gdf["_county_key"] = gdf[county_col_shp].astype(str).apply(_normalize_county_key)
 
-        for county_key in sorted(csv_df["_county_key"].unique()):
-            county_csv = csv_df[csv_df["_county_key"] == county_key]
+        # Build shapefile PCT lists per county from the SHAPEFILE —
+        # not from the CSV.  This ensures every shapefile county has
+        # its PCTs tracked even if the CSV county name doesn't match.
+        shp_pcts_by_county: dict[str, list[str]] = {}
+        shp_fips_by_county: dict[str, str] = {}
+        for county_key in gdf["_county_key"].unique():
             county_gdf = gdf[gdf["_county_key"] == county_key]
+            shp_pcts_by_county[county_key] = (
+                county_gdf[pct_col].dropna().astype(str).str.strip().unique().tolist()
+            )
+            if fips_col and fips_col in county_gdf.columns and not county_gdf[fips_col].dropna().empty:
+                shp_fips_by_county[county_key] = str(county_gdf[fips_col].dropna().iloc[0]).strip()
+
+        # Iterate all counties from BOTH sources
+        all_county_keys = sorted(
+            set(csv_df["_county_key"].unique()) | set(gdf["_county_key"].unique())
+        )
+
+        for county_key in all_county_keys:
+            county_csv = csv_df[csv_df["_county_key"] == county_key]
+            shapefile_names = shp_pcts_by_county.get(county_key, [])
+            fips = shp_fips_by_county.get(county_key, "")
 
             report_names = (
                 county_csv[csv_pct_col].dropna().astype(str).str.strip().unique().tolist()
+                if not county_csv.empty else []
             )
-            shapefile_names = (
-                county_gdf[pct_col].dropna().astype(str).str.strip().unique().tolist()
-            )
-
-            fips = ""
-            if fips_col and fips_col in county_gdf.columns and not county_gdf[fips_col].dropna().empty:
-                fips = str(county_gdf[fips_col].dropna().iloc[0]).strip()
 
             result_df = match_precincts(report_names, shapefile_names, fips=fips)
             rows = [_row_from_matcher(r) for r in result_df.to_dict(orient="records")]

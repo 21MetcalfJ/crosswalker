@@ -15,8 +15,12 @@ router = APIRouter()
 # Auto-detection patterns (priority order — lower = better)
 # ---------------------------------------------------------------------------
 
+# Columns to NEVER suggest as a precinct identifier — they contain
+# pipe-separated or compound values from previous crosswalks.
+_PCT_EXCLUDE = re.compile(r"^(base_pcts|unique_id)$", re.I)
+
 _PCT_PATTERNS = [
-    re.compile(r"^(PCT|PRECINCT|PREC|VTD|NAME20|UNIQUE_ID)$", re.I),
+    re.compile(r"^(PCT|PRECINCT|PREC|VTD|NAME20)$", re.I),
     re.compile(r"(precinct|pct|vtd)", re.I),
 ]
 
@@ -118,7 +122,7 @@ def auto_detect(request: Request):
     csv_df = session.get("csv_df")
 
     return {
-        "shapefile_pct_candidates": _detect_cols(shp_cols, _PCT_PATTERNS),
+        "shapefile_pct_candidates": _detect_cols(shp_cols, _PCT_PATTERNS, exclude=_PCT_EXCLUDE),
         "shapefile_county_candidates": _detect_cols(shp_cols, _COUNTY_PATTERNS),
         "shapefile_fips_candidates": _detect_cols(shp_cols, _FIPS_PATTERNS),
         "csv_precinct_candidates": _detect_cols(csv_cols, _PCT_PATTERNS),
@@ -131,10 +135,16 @@ def auto_detect(request: Request):
 # Detection helpers
 # ---------------------------------------------------------------------------
 
-def _detect_cols(columns: list[str], patterns: list[re.Pattern]) -> list[str]:
+def _detect_cols(
+    columns: list[str],
+    patterns: list[re.Pattern],
+    exclude: re.Pattern | None = None,
+) -> list[str]:
     """Return columns matching any pattern, best priority first."""
     matches: list[tuple[int, str]] = []
     for col in columns:
+        if exclude and exclude.search(col):
+            continue
         for priority, pat in enumerate(patterns):
             if pat.search(col):
                 matches.append((priority, col))

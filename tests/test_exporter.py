@@ -97,11 +97,12 @@ def test_export_with_unmatched():
         assert len(loaded) == 1
 
 
-def test_export_shared_pct_separate_rows():
-    """Multiple SOS precincts -> same shapefile PCT -> each gets own row.
+def test_export_shared_pct_consolidates():
+    """Multiple SOS precincts -> same shapefile PCT -> consolidated into one row.
 
-    Previously results were merged; now each reporting unit is preserved
-    as its own row with the same geometry.
+    When multiple reporting precincts map to the same shapefile polygon,
+    the votes are summed and the geometry appears only once.  The precinct
+    name becomes the shapefile PCT name (base_pcts).
     """
     gdf = _make_gdf(["X", "Y"])
     csv_df = pd.DataFrame({
@@ -127,18 +128,14 @@ def test_export_shared_pct_separate_rows():
             output_path=out_path,
         )
         loaded = gpd.read_file(result)
-        # Three reporting units, not two shapefile PCTs
-        assert len(loaded) == 3
+        # Two shapefile polygons, not three reporting units
+        assert len(loaded) == 2
 
-        row_1a = loaded[loaded["precinct"] == "Ward1A"].iloc[0]
-        assert row_1a["votes_dem"] == 100
-        assert row_1a["votes_rep"] == 50
-        assert row_1a["base_pcts"] == "X"
-
-        row_1b = loaded[loaded["precinct"] == "Ward1B"].iloc[0]
-        assert row_1b["votes_dem"] == 60
-        assert row_1b["votes_rep"] == 30
-        assert row_1b["base_pcts"] == "X"
+        # Ward1A + Ward1B consolidated into "X" with summed votes
+        row_x = loaded[loaded["precinct"] == "X"].iloc[0]
+        assert row_x["votes_dem"] == 160  # 100 + 60
+        assert row_x["votes_rep"] == 80   # 50 + 30
+        assert row_x["base_pcts"] == "X"
 
         row_2 = loaded[loaded["precinct"] == "Ward2"].iloc[0]
         assert row_2["votes_dem"] == 200

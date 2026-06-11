@@ -59,8 +59,10 @@ def export_gpkg(
     # Keep only rows that actually matched something
     xw_matched = xw[xw["effective_pct"] != ""].copy()
 
-    # base_pcts = the shapefile PCT(s) matched to this reporting unit
-    xw_matched["base_pcts"] = xw_matched["effective_pct"]
+    # base_pcts = the shapefile PCT(s) matched to this reporting unit (sorted)
+    xw_matched["base_pcts"] = xw_matched["effective_pct"].apply(
+        lambda s: "|".join(sorted(p.strip() for p in s.split("|") if p.strip()))
+    )
 
     # --- 2. CSV results keyed by precinct_report (+ county when available) ---
     county_aware_csv = has_county and csv_county_col and csv_county_col in csv_df.columns
@@ -107,6 +109,35 @@ def export_gpkg(
                 if abs_col in grouped.columns:
                     grouped[col] = grouped[col].fillna(0) + grouped[abs_col].fillna(0)
                     grouped = grouped.drop(columns=[abs_col])
+
+    # --- 4c. Consolidate rows sharing the same base_pcts within a county -----
+    # When multiple reporting precincts map to the same shapefile polygon(s),
+    # they must collapse into ONE row (dissolve geometry, sum votes).  The
+    # precinct name becomes the base_pcts (the shapefile name).
+    bp_group_keys = ["county", "base_pcts"] if has_county else ["base_pcts"]
+    bp_sizes = grouped.groupby(bp_group_keys).size().reset_index(name="_cnt")
+    bp_dups = bp_sizes[bp_sizes["_cnt"] > 1]
+
+    if not bp_dups.empty:
+        # Split into clean (unique base_pcts) and dirty (shared base_pcts)
+        dup_set = set(
+            tuple(row[k] for k in bp_group_keys)
+            for _, row in bp_dups.iterrows()
+        )
+        is_dup = grouped.apply(
+            lambda r: tuple(r[k] for k in bp_group_keys) in dup_set, axis=1
+        )
+        clean = grouped[~is_dup].copy()
+        dirty = grouped[is_dup].copy()
+
+        # Re-aggregate dirty rows by base_pcts: sum votes, take first for text
+        dirty_agg: dict = {col: "sum" for col in num_cols if col in dirty.columns}
+        dirty_agg["precinct_report"] = "first"  # will be overwritten below
+        dissolved = dirty.groupby(bp_group_keys, as_index=False).agg(dirty_agg)
+        # Use the base_pcts as the precinct name
+        dissolved["precinct_report"] = dissolved["base_pcts"]
+
+        grouped = pd.concat([clean, dissolved], ignore_index=True)
 
     # --- 5. Build geometry (from base_pcts, not precinct_report) -------------
     if use_compound_key:

@@ -115,9 +115,22 @@ export default function CountyEditorPage({ county, onBack }) {
             cellRenderer: p => {
                 const pcts = p.value || []
                 const isShared = pcts.some(pct => p.context?.sharedPcts?.has(pct))
+                const MAX_SHOW = 3
+                const display = pcts.length <= MAX_SHOW
+                    ? pcts.join(', ')
+                    : pcts.slice(0, MAX_SHOW).join(', ') + ` +${pcts.length - MAX_SHOW} more`
                 return (
-                    <span>
-                        {pcts.join(', ')}
+                    <span title={pcts.join(', ')}>
+                        {display}
+                        {pcts.length > MAX_SHOW && (
+                            <span style={{
+                                marginLeft: 6, fontSize: 10, fontWeight: 600, color: '#555',
+                                background: '#e8e8e8', borderRadius: 3, padding: '1px 5px',
+                                verticalAlign: 'middle',
+                            }}>
+                                {pcts.length}
+                            </span>
+                        )}
                         {isShared && (
                             <span title="Shared PCT" style={{
                                 marginLeft: 6, fontSize: 10, fontWeight: 600, color: '#7b4f00',

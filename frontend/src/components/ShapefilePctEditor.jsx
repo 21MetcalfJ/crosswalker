@@ -1,6 +1,6 @@
 // frontend/src/components/ShapefilePctEditor.jsx
 import { forwardRef, useCallback, useImperativeHandle, useMemo, useRef, useState } from 'react'
-import Select from 'react-select'
+import Select, { components } from 'react-select'
 
 const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
   { value, context },
@@ -19,6 +19,13 @@ const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
     [selected],
   )
 
+  const orphanOptions = useMemo(() => {
+    const all = context.allShapefilePcts || []
+    const assigned = new Set(context.assignedShapefilePcts || [])
+    const currentSelected = new Set(selected.map(s => s.value))
+    return all.filter(p => !assigned.has(p) && !currentSelected.has(p))
+  }, [context.allShapefilePcts, context.assignedShapefilePcts, selected])
+
   const options = useMemo(() => {
     const all = context.allShapefilePcts || []
     const assigned = new Set(context.assignedShapefilePcts || [])
@@ -36,7 +43,23 @@ const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
     setSelected(val)
   }, [])
 
-  const formatOptionLabel = useCallback((opt) => {
+  const handleSelectAllUnassigned = useCallback(() => {
+    const currentSelected = new Set(selected.map(s => s.value))
+    const newItems = orphanOptions
+      .filter(p => !currentSelected.has(p))
+      .map(p => ({ value: p, label: p }))
+    const merged = [...selected, ...newItems]
+    selectedRef.current = merged
+    setSelected(merged)
+  }, [selected, orphanOptions])
+
+  const handleClearAll = useCallback(() => {
+    selectedRef.current = []
+    setSelected([])
+  }, [])
+
+  const formatOptionLabel = useCallback((opt, { context: ctx }) => {
+    if (ctx === 'value') return opt.label
     const assignedElsewhere = assignedSet.has(opt.value) && !selectedSet.has(opt.value)
     return (
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -48,6 +71,15 @@ const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
     )
   }, [assignedSet, selectedSet])
 
+  const ValueContainer = useCallback(({ children, ...props }) => (
+    <components.ValueContainer {...props}>
+      <div style={{ maxHeight: 90, overflowY: 'auto', display: 'flex', flexWrap: 'wrap', gap: 2, flex: 1 }}>
+        {Array.isArray(children) ? children[0] : null}
+      </div>
+      {Array.isArray(children) ? children[1] : children}
+    </components.ValueContainer>
+  ), [])
+
   useImperativeHandle(ref, () => ({
     getValue:            () => selectedRef.current.map(s => s.value),
     isCancelBeforeStart: () => false,
@@ -58,8 +90,34 @@ const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
     <div
       className="ag-custom-component-popup"
       tabIndex={-1}
-      style={{ width: 320, position: 'relative' }}
+      style={{ width: 360, position: 'relative' }}
     >
+      <div style={{ display: 'flex', gap: 6, padding: '6px 6px 4px', background: '#f8f8f8', borderBottom: '1px solid #e0e0e0' }}>
+        <button
+          onMouseDown={e => { e.preventDefault(); e.stopPropagation(); handleSelectAllUnassigned() }}
+          disabled={orphanOptions.length === 0}
+          style={{
+            flex: 1, padding: '4px 8px', fontSize: 11, fontWeight: 600,
+            border: '1px solid #ccc', borderRadius: 3, cursor: orphanOptions.length ? 'pointer' : 'default',
+            background: orphanOptions.length ? '#fff' : '#f0f0f0',
+            color: orphanOptions.length ? '#1565c0' : '#aaa',
+          }}
+        >
+          + All unassigned ({orphanOptions.length})
+        </button>
+        <button
+          onMouseDown={e => { e.preventDefault(); e.stopPropagation(); handleClearAll() }}
+          disabled={selected.length === 0}
+          style={{
+            padding: '4px 8px', fontSize: 11, fontWeight: 600,
+            border: '1px solid #ccc', borderRadius: 3, cursor: selected.length ? 'pointer' : 'default',
+            background: selected.length ? '#fff' : '#f0f0f0',
+            color: selected.length ? '#c62828' : '#aaa',
+          }}
+        >
+          Clear
+        </button>
+      </div>
       <Select
         isMulti
         autoFocus
@@ -69,10 +127,18 @@ const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
         onChange={handleChange}
         options={options}
         formatOptionLabel={formatOptionLabel}
+        components={{ ValueContainer }}
         styles={{
+          valueContainer: base => ({ ...base, padding: '4px 8px' }),
+          multiValue: base => ({ ...base, margin: '1px 2px', fontSize: 12 }),
           menuList: base => ({ ...base, maxHeight: 250 }),
         }}
       />
+      {selected.length > 3 && (
+        <div style={{ padding: '3px 8px', fontSize: 11, color: '#666', background: '#f8f8f8', borderTop: '1px solid #e0e0e0' }}>
+          {selected.length} PCTs selected
+        </div>
+      )}
     </div>
   )
 })
