@@ -52,6 +52,7 @@ class ConfigureRequest(BaseModel):
     csv_precinct_col: str
     csv_county_col: str | None = None
     results_cols: list[str]
+    use_uid_display: bool = False
 
 
 @router.post("/configure")
@@ -128,6 +129,7 @@ def auto_detect(request: Request):
         "csv_precinct_candidates": _detect_cols(csv_cols, _PCT_PATTERNS),
         "csv_county_candidates": _detect_cols(csv_cols, _COUNTY_PATTERNS),
         "csv_results_candidates": _detect_results_cols(csv_cols, csv_df),
+        "has_unique_id": "UNIQUE_ID" in shp_cols,
     }
 
 

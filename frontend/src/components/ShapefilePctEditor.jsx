@@ -6,7 +6,9 @@ const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
   { value, context },
   ref,
 ) {
-  const initial = (value || []).map(v => ({ value: v, label: v }))
+  const uid = context.pctToUid
+  const lbl = (v) => (uid && uid[v]) || v
+  const initial = (value || []).map(v => ({ value: v, label: lbl(v) }))
   const [selected, setSelected] = useState(initial)
   const selectedRef = useRef(initial)
 
@@ -31,10 +33,10 @@ const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
     const assigned = new Set(context.assignedShapefilePcts || [])
     const currentSelected = new Set(selected.map(s => s.value))
     const orphans = all.filter(p => !assigned.has(p) || currentSelected.has(p))
-      .sort((a, b) => a.localeCompare(b))
+      .sort((a, b) => lbl(a).localeCompare(lbl(b)))
     const rest = all.filter(p => assigned.has(p) && !currentSelected.has(p))
-      .sort((a, b) => a.localeCompare(b))
-    return [...orphans, ...rest].map(p => ({ value: p, label: p }))
+      .sort((a, b) => lbl(a).localeCompare(lbl(b)))
+    return [...orphans, ...rest].map(p => ({ value: p, label: lbl(p) }))
   }, [context.allShapefilePcts, context.assignedShapefilePcts, selected])
 
   const handleChange = useCallback((newSelected) => {
@@ -47,7 +49,7 @@ const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
     const currentSelected = new Set(selected.map(s => s.value))
     const newItems = orphanOptions
       .filter(p => !currentSelected.has(p))
-      .map(p => ({ value: p, label: p }))
+      .map(p => ({ value: p, label: lbl(p) }))
     const merged = [...selected, ...newItems]
     selectedRef.current = merged
     setSelected(merged)

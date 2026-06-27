@@ -140,17 +140,25 @@ def export_gpkg(
         grouped = pd.concat([clean, dissolved], ignore_index=True)
 
     # --- 5. Build geometry (from base_pcts, not precinct_report) -------------
+    # When UNIQUE_ID exists, also key geometry by UID name portions so that
+    # counties with non-unique PCT values (uses_uid_keys) can look up geometry.
+    has_uid_col = "UNIQUE_ID" in shapefile_gdf.columns
+
+    # _primary_keys tracks the canonical (PCT-based) geometry keys.
+    # UID-name keys are aliases added for lookup — excluded from orphan detection.
     if use_compound_key:
-        # Compound key: (COUNTY, pct) → geometry.
-        # Handles duplicate PCT names across counties (e.g. "Town Hall" × 10).
-        # Some shapefiles contain duplicate rows for the same key (e.g. a
-        # real polygon plus tiny slivers from topological cleanup).
-        # Accumulate all geometries per key and union them.
         _geom_lists: dict[tuple[str, str], list] = {}
+        _primary_compound_keys: set[tuple[str, str]] = set()
         for _, row in shapefile_gdf.iterrows():
             cty = str(row[shapefile_county_col]).strip().upper()
             pct = str(row[shapefile_pct_col]).strip()
             _geom_lists.setdefault((cty, pct), []).append(row.geometry)
+            _primary_compound_keys.add((cty, pct))
+            if has_uid_col and pd.notna(row.get("UNIQUE_ID")):
+                uid_raw = str(row["UNIQUE_ID"]).strip()
+                uid_name = uid_raw.split("-:-", 1)[1].strip() if "-:-" in uid_raw else uid_raw.strip()
+                if uid_name and uid_name != pct:
+                    _geom_lists.setdefault((cty, uid_name), []).append(row.geometry)
         pct_to_geom: dict[tuple[str, str], object] = {
             k: unary_union(gs) if len(gs) > 1 else gs[0]
             for k, gs in _geom_lists.items()
@@ -169,12 +177,17 @@ def export_gpkg(
             else:
                 geometries.append(unary_union(geoms))
     else:
-        # Simple key: pct → geometry (no county disambiguation).
-        # Same sliver-safe accumulation as compound key path above.
         _geom_lists_simple: dict[str, list] = {}
+        _primary_simple_keys: set[str] = set()
         for _, row in shapefile_gdf.iterrows():
             key = str(row[shapefile_pct_col]).strip()
             _geom_lists_simple.setdefault(key, []).append(row.geometry)
+            _primary_simple_keys.add(key)
+            if has_uid_col and pd.notna(row.get("UNIQUE_ID")):
+                uid_raw = str(row["UNIQUE_ID"]).strip()
+                uid_name = uid_raw.split("-:-", 1)[1].strip() if "-:-" in uid_raw else uid_raw.strip()
+                if uid_name and uid_name != key:
+                    _geom_lists_simple.setdefault(uid_name, []).append(row.geometry)
         pct_to_geom_simple: dict[str, object] = {
             k: unary_union(gs) if len(gs) > 1 else gs[0]
             for k, gs in _geom_lists_simple.items()
@@ -194,6 +207,22 @@ def export_gpkg(
     grouped = gpd.GeoDataFrame(grouped, geometry=geometries, crs=shapefile_gdf.crs)
 
     # Track which shapefile PCTs are consumed by a match.
+    # base_pcts may contain UID names — build a reverse lookup so we can also
+    # mark the corresponding PCT primary key as claimed.
+    _uid_to_pct_map: dict[str, str] = {}
+    _uid_to_pct_compound: dict[tuple[str, str], tuple[str, str]] = {}
+    if has_uid_col:
+        for _, row in shapefile_gdf.iterrows():
+            pct = str(row[shapefile_pct_col]).strip()
+            uid_raw = str(row["UNIQUE_ID"]).strip() if pd.notna(row.get("UNIQUE_ID")) else ""
+            uid_name = uid_raw.split("-:-", 1)[1].strip() if "-:-" in uid_raw else uid_raw.strip()
+            if uid_name and uid_name != pct:
+                if use_compound_key:
+                    cty = str(row[shapefile_county_col]).strip().upper()
+                    _uid_to_pct_compound[(cty, uid_name)] = (cty, pct)
+                else:
+                    _uid_to_pct_map[uid_name] = pct
+
     if use_compound_key:
         claimed_keys: set[tuple[str, str]] = set()
         for _, grow in grouped.iterrows():
@@ -202,6 +231,9 @@ def export_gpkg(
                 p = p.strip()
                 if p:
                     claimed_keys.add((county, p))
+                    prim = _uid_to_pct_compound.get((county, p))
+                    if prim:
+                        claimed_keys.add(prim)
     else:
         claimed_pcts: set[str] = set()
         for base in grouped["base_pcts"]:
@@ -209,15 +241,18 @@ def export_gpkg(
                 p = p.strip()
                 if p:
                     claimed_pcts.add(p)
+                    prim = _uid_to_pct_map.get(p)
+                    if prim:
+                        claimed_pcts.add(prim)
 
     # --- 6. Add orphan shapefile PCTs (not claimed by any match) -------------
-    # Orphans have no reporting unit — precinct and base_pcts are both the
-    # shapefile PCT name.
+    # Only iterate primary (PCT-based) keys — UID aliases are excluded.
     orphan_rows = []
 
     if use_compound_key:
-        for key, geom in pct_to_geom.items():
+        for key in _primary_compound_keys:
             if key not in claimed_keys:
+                geom = pct_to_geom[key]
                 cty, pct_name = key
                 row_dict: dict = {
                     "precinct_report": pct_name,
@@ -228,8 +263,9 @@ def export_gpkg(
                     row_dict[col] = 0
                 orphan_rows.append((row_dict, geom))
     else:
-        for pct_name, geom in pct_to_geom_simple.items():
+        for pct_name in _primary_simple_keys:
             if pct_name not in claimed_pcts:
+                geom = pct_to_geom_simple[pct_name]
                 row_dict = {
                     "precinct_report": pct_name,
                     "base_pcts": pct_name,

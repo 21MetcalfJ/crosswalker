@@ -8,6 +8,8 @@ export default function ConfigurePage({ shapefileColumns, csvColumns, onBack, on
     const [csvPct, setCsvPct] = useState('')
     const [csvCounty, setCsvCounty] = useState('')
     const [resultsCols, setResultsCols] = useState([])
+    const [hasUniqueId, setHasUniqueId] = useState(false)
+    const [useUidDisplay, setUseUidDisplay] = useState(false)
     const [warnings, setWarnings] = useState([])
     const [error, setError] = useState(null)
 
@@ -19,6 +21,7 @@ export default function ConfigurePage({ shapefileColumns, csvColumns, onBack, on
             if (data.csv_precinct_candidates?.length) setCsvPct(data.csv_precinct_candidates[0])
             if (data.csv_county_candidates?.length) setCsvCounty(data.csv_county_candidates[0])
             if (data.csv_results_candidates?.length) setResultsCols(data.csv_results_candidates)
+            if (data.has_unique_id) { setHasUniqueId(true); setUseUidDisplay(true) }
         }).catch(() => {})
     }, [])
 
@@ -38,6 +41,7 @@ export default function ConfigurePage({ shapefileColumns, csvColumns, onBack, on
             csv_precinct_col: csvPct,
             csv_county_col: csvCounty || null,
             results_cols: resultsCols,
+            use_uid_display: useUidDisplay,
         }
         try {
             const result = await apiConfigure(config)
@@ -92,6 +96,13 @@ export default function ConfigurePage({ shapefileColumns, csvColumns, onBack, on
                             {shapefileColumns.map(c => <option key={c} value={c}>{c}</option>)}
                         </select>
                     </label>
+                    {hasUniqueId && (
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: '#555', marginTop: 6, cursor: 'pointer' }}>
+                            <input type="checkbox" checked={useUidDisplay} onChange={e => setUseUidDisplay(e.target.checked)} />
+                            Show UNIQUE_ID codes in editor
+                            <span style={{ fontSize: 11, color: '#999' }}>(easier QC when codes differ from precinct names)</span>
+                        </label>
+                    )}
                 </div>
                 <div style={{ flex: 1, minWidth: 280 }}>
                     <h3 style={{ fontSize: 16, marginBottom: 12 }}>CSV</h3>

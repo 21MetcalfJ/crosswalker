@@ -36,7 +36,7 @@ function titleCase(s) {
     return s.replace(/\w\S*/g, t => t.charAt(0).toUpperCase() + t.slice(1).toLowerCase())
 }
 
-export default function CountyEditorPage({ county, onBack }) {
+export default function CountyEditorPage({ county, useUidDisplay, onBack }) {
     const gridRef = useRef(null)
     const [rowData, setRowData] = useState([])
     const [liveRows, setLiveRows] = useState([])
@@ -46,6 +46,7 @@ export default function CountyEditorPage({ county, onBack }) {
     const [dirty, setDirty] = useState(false)
     const [error, setError] = useState(null)
     const [saveOk, setSaveOk] = useState(false)
+    const [pctToUid, setPctToUid] = useState(null)
     const [orphanOpen, setOrphanOpen] = useState(false)
 
     useEffect(() => {
@@ -58,6 +59,7 @@ export default function CountyEditorPage({ county, onBack }) {
                 setRowData(rows)
                 setLiveRows(rows)
                 setShapefilePcts(data.shapefile_pcts ?? [])
+                if (useUidDisplay && data.pct_to_uid) setPctToUid(data.pct_to_uid)
             })
             .catch(err => setError(err.message))
             .finally(() => setLoading(false))
@@ -87,9 +89,13 @@ export default function CountyEditorPage({ county, onBack }) {
         return new Set([...counts.entries()].filter(([, n]) => n > 1).map(([p]) => p))
     }, [liveRows])
 
+    const displayLabel = useCallback((pct) => {
+        return (pctToUid && pctToUid[pct]) || pct
+    }, [pctToUid])
+
     const context = useMemo(
-        () => ({ allShapefilePcts: shapefilePcts, assignedShapefilePcts, sharedPcts }),
-        [shapefilePcts, assignedShapefilePcts, sharedPcts],
+        () => ({ allShapefilePcts: shapefilePcts, assignedShapefilePcts, sharedPcts, pctToUid }),
+        [shapefilePcts, assignedShapefilePcts, sharedPcts, pctToUid],
     )
 
     const colDefs = useMemo(() => [
@@ -114,13 +120,15 @@ export default function CountyEditorPage({ county, onBack }) {
             },
             cellRenderer: p => {
                 const pcts = p.value || []
+                const uid = p.context?.pctToUid
+                const labeled = pcts.map(pct => (uid && uid[pct]) || pct)
                 const isShared = pcts.some(pct => p.context?.sharedPcts?.has(pct))
                 const MAX_SHOW = 3
-                const display = pcts.length <= MAX_SHOW
-                    ? pcts.join(', ')
-                    : pcts.slice(0, MAX_SHOW).join(', ') + ` +${pcts.length - MAX_SHOW} more`
+                const display = labeled.length <= MAX_SHOW
+                    ? labeled.join(', ')
+                    : labeled.slice(0, MAX_SHOW).join(', ') + ` +${labeled.length - MAX_SHOW} more`
                 return (
-                    <span title={pcts.join(', ')}>
+                    <span title={labeled.join(', ')}>
                         {display}
                         {pcts.length > MAX_SHOW && (
                             <span style={{
@@ -353,7 +361,7 @@ export default function CountyEditorPage({ county, onBack }) {
                             </button>
                             {orphanOpen && (
                                 <div style={{ padding: '10px 14px', fontFamily: 'monospace', fontSize: 12, color: '#555', lineHeight: 1.8 }}>
-                                    {orphanPcts.join('  ·  ')}
+                                    {orphanPcts.map(p => displayLabel(p)).join('  ·  ')}
                                 </div>
                             )}
                         </div>

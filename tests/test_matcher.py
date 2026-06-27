@@ -41,7 +41,10 @@ def test_numeric_id_match():
 
 
 def test_fuzzy_match():
-    df = match_precincts(["Springfeld Township"], ["Springfield Township"])
+    df = match_precincts(
+        ["Springfeld Township"],
+        ["Springfield Township", "Greenville Borough"],
+    )
     row = df.iloc[0]
     assert row["pct_matched"] == "Springfield Township"
     assert "fuzzy" in row["match_method"]
@@ -115,10 +118,16 @@ def test_normalize_ordinals():
 
 
 def test_normalize_ward_abbreviation():
-    """W1, W 2, w3 → stripped to bare number."""
+    """W+digit (no space) → stripped to bare number.
+
+    A standalone "W" with a space falls through to the bare-letter compass
+    rule (W → west) — disambiguating spaced ward labels from W-prefixed
+    place names was unsafe, so the no-space variant is the only one we
+    treat as a ward abbreviation.
+    """
     assert _normalize_name("W1") == "1"
-    assert _normalize_name("W 2") == "2"
     assert _normalize_name("w3") == "3"
+    assert _normalize_name("W 2") == "west 2"
 
 
 def test_normalize_parenthetical():

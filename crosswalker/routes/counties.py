@@ -133,6 +133,7 @@ def get_county(request: Request, county_name: str):
         "county": county_data["county"],
         "rows": county_data["rows"],
         "shapefile_pcts": shapefile_pcts,
+        "pct_to_uid": county_data.get("pct_to_uid"),
         "finalized": county_data.get("finalized", False),
     }
 

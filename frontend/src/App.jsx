@@ -11,6 +11,7 @@ export default function App() {
     const [shapefileInfo, setShapefileInfo] = useState(null)
     const [csvInfo, setCsvInfo] = useState(null)
     const [selectedCounty, setSelectedCounty] = useState(null)
+    const [useUidDisplay, setUseUidDisplay] = useState(false)
 
     if (step === 'upload') {
         return (
@@ -30,7 +31,8 @@ export default function App() {
                 shapefileColumns={shapefileInfo?.columns || []}
                 csvColumns={csvInfo?.columns || []}
                 onBack={() => setStep('upload')}
-                onRun={async () => {
+                onRun={async (config) => {
+                    setUseUidDisplay(config.use_uid_display ?? false)
                     setStep('running')
                     try {
                         await runCrosswalk()
@@ -72,6 +74,7 @@ export default function App() {
         return (
             <CountyEditorPage
                 county={selectedCounty}
+                useUidDisplay={useUidDisplay}
                 onBack={() => setStep('summary')}
             />
         )
