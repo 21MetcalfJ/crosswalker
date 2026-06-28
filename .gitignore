@@ -8,7 +8,6 @@ build/
 
 # Node / Vite
 frontend/node_modules/
-frontend_dist/
 
 # IDE
 .vscode/
