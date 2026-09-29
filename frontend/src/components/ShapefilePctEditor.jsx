@@ -7,7 +7,14 @@ const ShapefilePctEditor = forwardRef(function ShapefilePctEditor(
   ref,
 ) {
   const uid = context.pctToUid
-  const lbl = (v) => (uid && uid[v]) || v
+  // uid values are arrays (many UIDs can share one PCT for shared polling
+  // sites) — join so every code shows, not just one.
+  const lbl = (v) => {
+    const c = uid && uid[v]
+    if (Array.isArray(c) && c.length) return c.join(' / ')
+    if (typeof c === 'string' && c) return c
+    return v
+  }
   const initial = (value || []).map(v => ({ value: v, label: lbl(v) }))
   const [selected, setSelected] = useState(initial)
   const selectedRef = useRef(initial)

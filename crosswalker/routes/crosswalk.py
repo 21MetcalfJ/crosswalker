@@ -14,6 +14,31 @@ def _normalize_county_key(s: str) -> str:
     return s.upper().strip().replace("&", "AND").replace("  ", " ")
 
 
+def _emit_pct_to_uid(
+    uid_name_to_pct: dict[str, str] | None,
+    uid_run_won: bool,
+    uses_uid: bool,
+) -> dict[str, list[str]] | None:
+    """Build the PCT→[UID names] map the frontend uses to label PCTs.
+
+    Returned only when the winning matcher run actually spoke UIDs
+    (``uid_run_won``). Emitting it on a PCT-won run makes the editor paint
+    PCT values with UID codes — the "runs UID, shows PCT" apples-to-oranges
+    complaint. In the ``uses_uid`` path the row identifiers themselves are
+    UID names, so no label map is needed; return None.
+
+    Value type is ``list[str]``: two UID names can share the same PCT
+    (shared polling site), and the earlier inverse-dict form silently
+    dropped all but one code — losing QC information.
+    """
+    if uses_uid or not uid_run_won or not uid_name_to_pct:
+        return None
+    out: dict[str, list[str]] = {}
+    for uid_name, pct in uid_name_to_pct.items():
+        out.setdefault(pct, []).append(uid_name)
+    return out
+
+
 def _row_from_matcher(record: dict) -> dict:
     """Convert a matcher DataFrame record to a session county row."""
     method = record.get("match_method") or "none"
@@ -89,7 +114,13 @@ def run_crosswalk(request: Request):
             pct_unique = list(dict.fromkeys(pct_vals))
             pct_has_dupes = len(pct_vals) > len(pct_unique)
 
-            if has_uid:
+            # Per-county UID presence: has_uid is the file-wide check, but a
+            # given county may have all-null UNIQUE_ID values. Downgrade this
+            # county to the no-UID path in that case — otherwise pct_has_dupes
+            # would silently empty the roster (uid_map ends up {}).
+            county_has_uid = has_uid and not county_gdf["UNIQUE_ID"].dropna().empty if has_uid else False
+
+            if county_has_uid:
                 uid_map: dict[str, str] = {}
                 for _, srow in county_gdf[[pct_col, "UNIQUE_ID"]].dropna().iterrows():
                     uid_raw = str(srow["UNIQUE_ID"]).strip()
@@ -100,7 +131,10 @@ def run_crosswalk(request: Request):
                 shp_uid_to_pct_by_county[county_key] = uid_map
 
                 if pct_has_dupes:
-                    # PCT not unique — use UID names as primary identifiers
+                    # PCT not unique — use UID names as primary identifiers so
+                    # shared-PCT features stay distinct. In this path there is
+                    # no dual PCT-run alternate: a PCT-run would necessarily
+                    # be worse (fewer candidates than distinct features).
                     uid_names = list(uid_map.keys())
                     shp_names_by_county[county_key] = uid_names
                     shp_uids_by_county[county_key] = None
@@ -138,16 +172,21 @@ def run_crosswalk(request: Request):
 
             uid_name_to_pct = shp_uid_to_pct_by_county.get(county_key)
             if uses_uid:
-                # UID names are already the primary candidates — no dual-field
+                # UID names are already the primary candidates — shapefile_names
+                # IS the UID-name list. Frontend labels display UID names as-is;
+                # no pct_to_uid is needed (identifier space is UID).
                 result_df = match_precincts(report_names, shapefile_names, fips=fips)
+                uid_run_won = True  # semantically: identifiers are UID names
             else:
                 unique_ids = shp_uids_by_county.get(county_key)
                 result_df = match_precincts(report_names, shapefile_names, fips=fips, unique_ids=unique_ids, uid_name_to_pct=uid_name_to_pct)
+                uid_run_won = bool(result_df.attrs.get("uid_run_won", False))
             rows = [_row_from_matcher(r) for r in result_df.to_dict(orient="records")]
 
-            pct_to_uid: dict[str, str] | None = None
-            if uid_name_to_pct:
-                pct_to_uid = {v: k for k, v in uid_name_to_pct.items()}
+            # Only expose UID labels when we actually matched on UIDs.
+            # Emitting pct_to_uid on a PCT-run makes the frontend paint PCT
+            # values with UID codes — apples-to-oranges.
+            pct_to_uid = _emit_pct_to_uid(uid_name_to_pct, uid_run_won, uses_uid)
 
             counties[county_key] = {
                 "county": county_key,
@@ -170,7 +209,13 @@ def run_crosswalk(request: Request):
 
         uid_name_to_pct = None
         uses_uid = False
-        if "UNIQUE_ID" in gdf.columns:
+        uid_run_won = False
+        # Same per-county rule as above: guard against an all-null UNIQUE_ID
+        # column even when the column exists.
+        has_uid_here = (
+            "UNIQUE_ID" in gdf.columns and not gdf["UNIQUE_ID"].dropna().empty
+        )
+        if has_uid_here:
             uid_name_to_pct = {}
             for _, srow in gdf[[pct_col, "UNIQUE_ID"]].dropna().iterrows():
                 uid_raw = str(srow["UNIQUE_ID"]).strip()
@@ -183,20 +228,20 @@ def run_crosswalk(request: Request):
                 # PCT not unique — use UID names as primary
                 shapefile_names = list(uid_name_to_pct.keys())
                 uses_uid = True
+                uid_run_won = True
                 result_df = match_precincts(report_names, shapefile_names, fips=fips)
             else:
                 shapefile_names = pct_unique
                 unique_ids = gdf["UNIQUE_ID"].dropna().astype(str).str.strip().unique().tolist()
                 result_df = match_precincts(report_names, shapefile_names, fips=fips, unique_ids=unique_ids, uid_name_to_pct=uid_name_to_pct)
+                uid_run_won = bool(result_df.attrs.get("uid_run_won", False))
         else:
             shapefile_names = pct_unique
             result_df = match_precincts(report_names, shapefile_names, fips=fips)
 
         rows = [_row_from_matcher(r) for r in result_df.to_dict(orient="records")]
 
-        pct_to_uid = None
-        if uid_name_to_pct:
-            pct_to_uid = {v: k for k, v in uid_name_to_pct.items()}
+        pct_to_uid = _emit_pct_to_uid(uid_name_to_pct, uid_run_won, uses_uid)
 
         counties["ALL"] = {
             "county": "All Precincts",

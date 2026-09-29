@@ -134,6 +134,10 @@ def get_county(request: Request, county_name: str):
         "rows": county_data["rows"],
         "shapefile_pcts": shapefile_pcts,
         "pct_to_uid": county_data.get("pct_to_uid"),
+        # Tells the frontend which identifier space shapefile_pcts + rows are
+        # in. True → identifiers are UID names (no PCT labels needed).
+        # False → identifiers are PCTs and pct_to_uid may carry UID labels.
+        "uses_uid_keys": county_data.get("uses_uid_keys", False),
         "finalized": county_data.get("finalized", False),
     }
 

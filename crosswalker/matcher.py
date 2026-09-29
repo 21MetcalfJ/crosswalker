@@ -875,13 +875,24 @@ def match_precincts(
                 row["notes"] = f"UID match '{matched}' has no PCT mapping"
 
     # --- Auto-single: 1 non-admin report + 1 shapefile → force match ---
+    # Use best_candidates (the winning run's candidate list) so the filled
+    # value lives in the same identifier space as the rest of best_rows.
+    # If the UID run won we've already remapped best_rows to PCT — go one
+    # step further and fill with the PCT value via uid_name_to_pct.
     non_admin = [r for r in best_rows if r["match_method"] != "admin_bucket"]
-    if len(non_admin) == 1 and len(shapefile_names) == 1:
+    if len(non_admin) == 1 and len(best_candidates) == 1:
         r = non_admin[0]
         if not r["pct_matched"] or r["match_method"] not in _EXACT_LIKE_METHODS:
-            _fill(r, shapefile_names[0], fips, "auto_single", 100)
+            fill_val = best_candidates[0]
+            if uid_run_won and uid_name_to_pct:
+                fill_val = uid_name_to_pct.get(fill_val, fill_val)
+            _fill(r, fill_val, fips, "auto_single", 100)
 
-    return _to_df(best_rows)
+    df = _to_df(best_rows)
+    # Callers use this to decide whether to expose UID labels to the UI:
+    # if the PCT run won, showing UID codes is apples-to-oranges.
+    df.attrs["uid_run_won"] = uid_run_won
+    return df
 
 
 def merge_match_runs(

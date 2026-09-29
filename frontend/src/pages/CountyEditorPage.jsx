@@ -90,7 +90,13 @@ export default function CountyEditorPage({ county, useUidDisplay, onBack }) {
     }, [liveRows])
 
     const displayLabel = useCallback((pct) => {
-        return (pctToUid && pctToUid[pct]) || pct
+        // pctToUid values are arrays: shared polling sites can carry two UID
+        // codes for the same PCT. Join with " / " so the QC surface shows
+        // every code instead of silently keeping just one.
+        const codes = pctToUid && pctToUid[pct]
+        if (Array.isArray(codes) && codes.length) return codes.join(' / ')
+        if (typeof codes === 'string' && codes) return codes  // legacy shape
+        return pct
     }, [pctToUid])
 
     const context = useMemo(
@@ -121,7 +127,13 @@ export default function CountyEditorPage({ county, useUidDisplay, onBack }) {
             cellRenderer: p => {
                 const pcts = p.value || []
                 const uid = p.context?.pctToUid
-                const labeled = pcts.map(pct => (uid && uid[pct]) || pct)
+                const labelOf = (pct) => {
+                    const c = uid && uid[pct]
+                    if (Array.isArray(c) && c.length) return c.join(' / ')
+                    if (typeof c === 'string' && c) return c
+                    return pct
+                }
+                const labeled = pcts.map(labelOf)
                 const isShared = pcts.some(pct => p.context?.sharedPcts?.has(pct))
                 const MAX_SHOW = 3
                 const display = labeled.length <= MAX_SHOW
