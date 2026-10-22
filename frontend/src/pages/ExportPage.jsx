@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { getAbsenteePreview, exportGpkg } from '../api.js'
+import { getAbsenteePreview, exportGpkg, exportXwalk } from '../api.js'
 
 function titleCase(s) {
     if (!s) return ''
@@ -76,6 +76,22 @@ export default function ExportPage({ onBack, onStartOver }) {
             setError(err.message)
         } finally {
             setExporting(false)
+        }
+    }
+
+    async function handleXwalk() {
+        setError(null)
+        try {
+            const resp = await exportXwalk()
+            const name = (resp.headers.get('Content-Disposition') || '').match(/filename="([^"]+)"/)?.[1] || 'xwalk.csv'
+            const url = URL.createObjectURL(await resp.blob())
+            const a = document.createElement('a')
+            a.href = url
+            a.download = name
+            a.click()
+            URL.revokeObjectURL(url)
+        } catch (err) {
+            setError(err.message)
         }
     }
 
@@ -211,6 +227,9 @@ export default function ExportPage({ onBack, onStartOver }) {
             {!loading && (
                 <div style={{ display: 'flex', gap: 10, justifyContent: 'center' }}>
                     <button onClick={onBack} style={btnStyle}>&larr; Back to Summary</button>
+                    <button onClick={handleXwalk} style={btnStyle} title="Reported unit → Martin key, for precinct-merge">
+                        Download crosswalk CSV
+                    </button>
                     <button
                         onClick={handleExport}
                         disabled={exporting}

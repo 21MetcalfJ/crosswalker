@@ -1,4 +1,4 @@
-"""Export route — GET /api/export/absentee-preview, POST /api/export."""
+"""Export route — GET /api/export/absentee-preview, POST /api/export, GET /api/export/xwalk."""
 
 from __future__ import annotations
 
@@ -9,12 +9,13 @@ from typing import Optional
 
 import pandas as pd
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
 from crosswalker.allocator import compute_absentee_allocation
 from crosswalker.exporter import export_gpkg
+from crosswalker.xwalk_export import build_xwalk, xwalk_csv
 
 router = APIRouter()
 
@@ -206,6 +207,21 @@ class AbsenteeBucketOverride(BaseModel):
 
 class ExportRequest(BaseModel):
     absentee_buckets: Optional[list[AbsenteeBucketOverride]] = None
+
+
+@router.get("/export/xwalk")
+def export_xwalk(request: Request):
+    """The CSV crosswalk for Martin (26_vh_mvt/precinct-merge): every reported unit -> its UNIQUE_ID key, or a new
+    key for a consolidation. Problems are rows with kind 'problem' and a note; merge_from_csv.py refuses them."""
+    gdf, _, config, counties = _session_data(request)
+    try:
+        rows, _, _ = build_xwalk(counties, gdf, config)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    state = next((r["fips"][:2] for r in rows if r["fips"]), "")
+    name = f"{state}_xwalk.csv" if state else "xwalk.csv"
+    return Response(xwalk_csv(rows), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 @router.post("/export")

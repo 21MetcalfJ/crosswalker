@@ -76,3 +76,14 @@ export async function exportGpkg(absenteeBuckets = null) {
     }
     return resp
 }
+
+// CSV crosswalk for Martin (26_vh_mvt/precinct-merge): reported unit -> UNIQUE_ID key / consolidation
+export async function exportXwalk() {
+    const resp = await fetch(`${BASE}/export/xwalk`)
+    if (!resp.ok) {
+        let detail = resp.statusText
+        try { detail = (await resp.json()).detail ?? resp.statusText } catch {}
+        throw new Error(detail)
+    }
+    return resp
+}
