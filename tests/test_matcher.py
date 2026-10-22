@@ -229,3 +229,32 @@ def test_written_ordinal_normalization():
     row10 = df[df["precinct_report"] == "Muscatine Tenth"].iloc[0]
     assert row10["pct_matched"] == "MUSCATINE 10"
     assert row10["match_method"] == "normalized_pct"
+
+
+def test_dotted_uid_codes_survive_sub_precinct_guard():
+    """NC Buncombe 2026: the ENR reports codes ("01.1"), PCT holds polling-place
+    names, and the codes live in UNIQUE_ID. The UID run matches every code, then
+    pct_matched becomes the name; the sub-precinct guard must judge the code it
+    matched, not the name (which has no digits), or every match is cleared."""
+    codes = ["01.1", "02.1", "08.2", "08.3", "14.2"]
+    names = ["STEPHENS LEE COMMUNITY CENTER", "MONTFORD COMMUNITY CENTER",
+             "SHILOH COMMUNITY CENTER", "FAITH TABERNACLE CHRISTIAN CENTER",
+             "ASHEVILLE PRE-SCHOOL"]
+    df = match_precincts(
+        codes, names, fips="37021",
+        unique_ids=[f"37021-:-{c}" for c in codes],
+        uid_name_to_pct=dict(zip(codes, names)),
+    )
+    got = dict(zip(df["precinct_report"], df["pct_matched"]))
+    assert got == dict(zip(codes, names))
+    assert set(df["match_method"]) == {"exact_uid"}
+
+
+def test_sub_precinct_guard_still_clears_transposed_uid_match():
+    """The guard still applies on the UID run: "745.1" may only land on 745."""
+    df = match_precincts(
+        ["745.1"], ["PLACE A", "PLACE B"], fips="12086",
+        unique_ids=["12086-:-451", "12086-:-999"],
+        uid_name_to_pct={"451": "PLACE A", "999": "PLACE B"},
+    )
+    assert df.iloc[0]["pct_matched"] in ("", None)

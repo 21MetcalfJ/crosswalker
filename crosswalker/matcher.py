@@ -1404,6 +1404,9 @@ def _refuse_sub_precinct_mismatch(rows: list[dict]) -> int:
         matched = row.get("pct_matched", "")
         if not matched or row.get("match_method") == "admin_bucket":
             continue
+        # On a UID-won run, judge the UID name the match was made on (set by
+        # the UID -> PCT remap); pct_matched may be a name with no digits.
+        matched = row.get("_matched_uid") or matched
         base = m.group(1).lstrip("0") or "0"
         cand = [t.lstrip("0") or "0" for t in re.findall(r"\d+", matched)]
         if cand and base in cand:
@@ -1764,6 +1767,11 @@ def match_precincts(
                 pct_val = uid_name_to_pct[matched]
                 row["pct_matched"] = pct_val
                 row["unique_id_matched"] = f"{fips}-:-{pct_val}" if fips else pct_val
+                # Keep the UID name the match was made on: when PCT holds
+                # polling-place names (NC Buncombe), the sub-precinct guard
+                # must judge "01.1" -> "01.1", not "01.1" -> a name with no
+                # digits. Dropped by _to_df, which selects CROSSWALK_COLUMNS.
+                row["_matched_uid"] = matched
             else:
                 row["pct_matched"] = ""
                 row["unique_id_matched"] = ""
@@ -1781,6 +1789,7 @@ def match_precincts(
         if not r["pct_matched"] or r["match_method"] not in _EXACT_LIKE_METHODS:
             fill_val = best_candidates[0]
             if uid_run_won and uid_name_to_pct and fill_val not in _contested:
+                r["_matched_uid"] = fill_val
                 fill_val = uid_name_to_pct.get(fill_val, fill_val)
             _fill(r, fill_val, fips, "auto_single", 100)
 
