@@ -98,6 +98,13 @@ _STRUCT_RPT_NOWARD_RE = re.compile(r"^(.+?)\s+([A-Z])$")
 _STRUCT_SHP_RE = re.compile(r"^([A-Z]+?)(\d+)-([A-Z])$")
 _STRUCT_SHP_NOWARD_RE = re.compile(r"^([A-Z]+)-([A-Z])$")
 
+# Both sides, OH Cuyahoga:  "BEDFORD -01-A" (ENR), "BEDFORD-01-A" (shapefile) → ("BEDFORD", "1", "A")
+_STRUCT_HYPHEN_WARD_RE = re.compile(r"^([A-Z][A-Z .']*?)\s*-\s*(\d+)-([A-Z])$")
+
+# A leading sequence number, OH Summit's ENR "001 AKRON 1-A" / "316 BATH TWP A": left on, every precinct was its
+# own group ("001 AKRON", "002 AKRON", ...) and no group could pair with the shapefile's "AK".
+_STRUCT_SEQ_RE = re.compile(r"^\d{1,3}\s+(?=[A-Z])")
+
 
 def _parse_structural(name: str) -> tuple[str, str | None, str | None]:
     """Decompose a precinct name into (municipality, ward, letter).
@@ -106,15 +113,23 @@ def _parse_structural(name: str) -> tuple[str, str | None, str | None]:
     Ward is "" for letter-only suffixes (e.g. "BATH TWP A").
     """
     name = name.strip()
-    for pat in (_STRUCT_RPT_RE, _STRUCT_SHP_RE):
-        m = pat.match(name)
-        if m:
-            return m.group(1), str(int(m.group(2))), m.group(3)
-    for pat in (_STRUCT_RPT_NOWARD_RE, _STRUCT_SHP_NOWARD_RE):
-        m = pat.match(name)
-        if m:
-            return m.group(1), "", m.group(2)
+    for text in dict.fromkeys((_STRUCT_SEQ_RE.sub("", name), name)):     # without the sequence number first
+        for pat in (_STRUCT_HYPHEN_WARD_RE, _STRUCT_RPT_RE, _STRUCT_SHP_RE):
+            m = pat.match(text)
+            if m:
+                return m.group(1).strip(), str(int(m.group(2))), m.group(3)
+        for pat in (_STRUCT_RPT_NOWARD_RE, _STRUCT_SHP_NOWARD_RE):
+            m = pat.match(text)
+            if m:
+                return m.group(1), "", m.group(2)
     return name, None, None
+
+
+def _exact_key(s: str) -> str:
+    """The exact-PCT match key: case, runs of spaces and spaces around hyphens don't count. OH Cuyahoga's ENR writes
+    "BEDFORD -01-A" for the shapefile's "BEDFORD-01-A"; the normalized match can't stand in, because stripping
+    "heights" there makes BEDFORD and BEDFORD HEIGHTS look alike."""
+    return re.sub(r"\s*-\s*", "-", re.sub(r"\s+", " ", s.lower().strip()))
 
 
 def _make_suffix(ward: str | None, letter: str | None) -> str | None:
@@ -867,7 +882,7 @@ def _match_against_candidates(
     this function is candidate-source-agnostic.
     """
     uid_shp: list[str]       = [f"{fips}-:-{p}" for p in candidate_values]
-    lower_pct: list[str]     = [p.lower().strip() for p in candidate_values]
+    lower_pct: list[str]     = [_exact_key(p) for p in candidate_values]
     norm_pct_list: list[str] = [_normalize_name(p) for p in candidate_values]
     norm_uid_list: list[str] = [_normalize_uid(u) for u in uid_shp]
     # Tokenized once: the abbreviated-token pass below is O(reports x
@@ -965,7 +980,7 @@ def _match_against_candidates(
         uid_report    = f"{fips}-:-{pct_report}" if fips else pct_report
         norm_uid_rep  = _normalize_uid(uid_report)
         norm_pct_rep  = _normalize_name(pct_report)
-        lower_pct_rep = pct_report.lower().strip()
+        lower_pct_rep = _exact_key(pct_report)
 
         row = _empty_row(pct_report, fips)
 
@@ -1222,7 +1237,10 @@ def _enforce_one_to_one(rows: list[dict]) -> None:
         if len(indices) <= 1:
             continue
         best_idx = max(indices, key=lambda i: (
-            1 if rows[i]["match_method"] in _EXACT_LIKE_METHODS else 0,
+            # A true exact name beats a normalized one: OH Cuyahoga's "CLEVELAND -04-F" (no such polygon) normalizes
+            # like "CLEVELAND HEIGHTS-04-F" ("heights" stripped) and took it from "CLEVELAND HEIGHTS -04-F" itself.
+            2 if rows[i]["match_method"] in ("exact_uid", "exact_pct")
+            else 1 if rows[i]["match_method"] in _EXACT_LIKE_METHODS else 0,
             # Two reports that normalize alike ("Lone Elm City", "Lone Elm
             # Township") claiming one polygon ("Lone Elm Township Voting
             # District"): the one whose place type agrees with the polygon's

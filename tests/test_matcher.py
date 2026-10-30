@@ -258,3 +258,60 @@ def test_sub_precinct_guard_still_clears_transposed_uid_match():
         uid_name_to_pct={"451": "PLACE A", "999": "PLACE B"},
     )
     assert df.iloc[0]["pct_matched"] in ("", None)
+
+
+# --- OH 2026-11-03 ENR files (Josh 2026-10-30: "improve the matcher in Cuyahoga ... summit as well") -------------
+
+def test_parse_structural_drops_a_sequence_number():
+    """Summit's ENR names lead with a sequence number ("001 AKRON 1-A"); left on, every precinct was its own group."""
+    from crosswalker.matcher import _parse_structural
+    assert _parse_structural("001 AKRON 1-A") == ("AKRON", "1", "A")
+    assert _parse_structural("316 BATH TWP A") == ("BATH TWP", "", "A")
+    assert _parse_structural("AK01-A") == ("AK", "1", "A")
+
+
+def test_parse_structural_hyphenated_ward():
+    """Cuyahoga: "BEDFORD -01-A" (ENR) and "BEDFORD-01-A" (shapefile) are town, ward, letter."""
+    from crosswalker.matcher import _parse_structural
+    assert _parse_structural("BEDFORD -01-A") == ("BEDFORD", "1", "A")
+    assert _parse_structural("BEDFORD-01-A") == ("BEDFORD", "1", "A")
+    assert _parse_structural("BAY VILLAGE-02-C") == ("BAY VILLAGE", "2", "C")
+    assert _parse_structural("BRECKSVILLE -00-H") == ("BRECKSVILLE", "0", "H")
+
+
+def test_cuyahoga_heights_towns_stay_apart():
+    """Stripping "heights" merges BEDFORD and BEDFORD HEIGHTS; the structural step keeps the towns apart."""
+    shp = [f"{t}-0{w}-{l}" for t in ("BEDFORD", "BEDFORD HEIGHTS") for w in (1, 2) for l in "AB"]
+    rpt = [f"{t} -0{w}-{l}" for t in ("BEDFORD", "BEDFORD HEIGHTS") for w in (1, 2) for l in "AB"]
+    df = match_precincts(rpt, shp, fips="39035")
+    got = dict(zip(df["precinct_report"], df["pct_matched"]))
+    assert got == {r: r.replace(" -", "-") for r in rpt}
+
+
+def test_summit_abbreviated_towns():
+    """Summit's shapefile abbreviates the towns: AKRON 1-A is AK01-A, NFLD CTR TWP A is NOFI-A."""
+    shp = [f"AK0{w}-{l}" for w in (1, 2) for l in "ABC"] + [f"NOFI-{l}" for l in "ABCD"] + [f"COPL-{l}" for l in "ABC"]
+    rpt = ([f"{i:03d} AKRON {w}-{l}" for i, (w, l) in enumerate([(w, l) for w in (1, 2) for l in "ABC"], 1)]
+           + [f"{344 + i} NFLD CTR TWP {l}" for i, l in enumerate("ABCD")] + [f"{325 + i} COPLEY TWP {l}" for i, l in enumerate("ABC")])
+    df = match_precincts(rpt, shp, fips="39153")
+    got = dict(zip(df["precinct_report"], df["pct_matched"]))
+    assert got["001 AKRON 1-A"] == "AK01-A" and got["006 AKRON 2-C"] == "AK02-C"
+    assert got["344 NFLD CTR TWP A"] == "NOFI-A" and got["347 NFLD CTR TWP D"] == "NOFI-D"
+    assert got["325 COPLEY TWP A"] == "COPL-A"
+
+
+def test_exact_match_ignores_spacing_around_hyphens():
+    """Cuyahoga's ENR "BEDFORD -06-A" is the shapefile's "BEDFORD-06-A" exactly. When BEDFORD's ENR list has a
+    precinct the shapefile lacks (-06-B), the structural step can't pair the towns, and stripping "heights" makes
+    BEDFORD and BEDFORD HEIGHTS look alike; the exact match must not need either."""
+    shp = ["BEDFORD-06-A", "BEDFORD HEIGHTS-06-A", "BEDFORD HEIGHTS-06-B", "CLEVELAND HEIGHTS-04-F"]
+    rpt = ["BEDFORD -06-A", "BEDFORD -06-B", "BEDFORD HEIGHTS -06-A", "BEDFORD HEIGHTS -06-B",
+           "CLEVELAND -04-F", "CLEVELAND HEIGHTS -04-F"]
+    df = match_precincts(rpt, shp, fips="39035")
+    got = dict(zip(df["precinct_report"], df["pct_matched"].fillna("")))
+    meth = dict(zip(df["precinct_report"], df["match_method"]))
+    assert got["BEDFORD -06-A"] == "BEDFORD-06-A" and meth["BEDFORD -06-A"] == "exact_pct"
+    assert got["BEDFORD HEIGHTS -06-B"] == "BEDFORD HEIGHTS-06-B"
+    assert got["CLEVELAND HEIGHTS -04-F"] == "CLEVELAND HEIGHTS-04-F"
+    assert got["CLEVELAND -04-F"] != "CLEVELAND HEIGHTS-04-F"
+    assert got["BEDFORD -06-B"] not in ("BEDFORD HEIGHTS-06-B",)
