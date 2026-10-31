@@ -315,3 +315,38 @@ def test_exact_match_ignores_spacing_around_hyphens():
     assert got["CLEVELAND HEIGHTS -04-F"] == "CLEVELAND HEIGHTS-04-F"
     assert got["CLEVELAND -04-F"] != "CLEVELAND HEIGHTS-04-F"
     assert got["BEDFORD -06-B"] not in ("BEDFORD HEIGHTS-06-B",)
+
+
+def test_cuyahoga_codes_with_the_same_ward_sets():
+    """The 2026-10-31 shapefile names Cuyahoga's precincts by town code (BAYV01A). Towns with the same ward set must
+    pair by abbreviation, not by chance: Bay Village / Brook Park / Parma Heights, Maple / Mayfield Heights, and the
+    one-precinct villages, where a trailing V is an unwritten "Village" (BHV, HHV, HVV, WDMV)."""
+    sets = {"BAY VILLAGE": "BAYV", "BROOK PARK": "BRPK", "PARMA HEIGHTS": "PAHT"}
+    two = {"MAPLE HEIGHTS": "MPHT", "MAYFIELD HEIGHTS": "MAHT"}
+    one = {"BROOKLYN HEIGHTS": "BHV", "BRATENAHL": "BRTNL", "BENTLEYVILLE": "BNTLY", "HIGHLAND HILLS": "HHV",
+           "HUNTING VALLEY": "HVV", "WOODMERE": "WDMV", "NEWBURGH HEIGHTS": "NEHT", "NORTH RANDALL": "NRAN"}
+    rpt, truth = [], {}
+    for town, code in sets.items():
+        for w in (1, 2):
+            for l in "AB":
+                truth[f"{town} -0{w}-{l}"] = f"{code}0{w}{l}"
+    for town, code in two.items():
+        for l in "ABC":
+            truth[f"{town} -01-{l}"] = f"{code}01{l}"
+    for town, code in one.items():
+        truth[f"{town} -00-A"] = f"{code}00A"
+    rpt = list(truth)
+    df = match_precincts(rpt, sorted(truth.values()), fips="39035")
+    got = dict(zip(df["precinct_report"], df["pct_matched"].fillna("")))
+    assert got == truth
+
+
+def test_cleveland_ward_sets_nearly_agree():
+    """ENR CLEVELAND has a precinct the shapefile lacks; the near-equal ward sets still pair, the extra stays empty."""
+    shp = [f"CLEVE0{w}{l}" for w in (1, 2, 3) for l in "ABC"] + [f"CLHT0{w}{l}" for w in (1, 2) for l in "AB"]
+    rpt = [f"CLEVELAND -0{w}-{l}" for w in (1, 2, 3) for l in "ABC"] + ["CLEVELAND -03-D"] + \
+          [f"CLEVELAND HEIGHTS -0{w}-{l}" for w in (1, 2) for l in "AB"]
+    df = match_precincts(rpt, shp, fips="39035")
+    got = dict(zip(df["precinct_report"], df["pct_matched"].fillna("")))
+    assert got["CLEVELAND -02-B"] == "CLEVE02B" and got["CLEVELAND HEIGHTS -02-A"] == "CLHT02A"
+    assert got["CLEVELAND -03-D"] == ""

@@ -101,6 +101,10 @@ _STRUCT_SHP_NOWARD_RE = re.compile(r"^([A-Z]+)-([A-Z])$")
 # Both sides, OH Cuyahoga:  "BEDFORD -01-A" (ENR), "BEDFORD-01-A" (shapefile) → ("BEDFORD", "1", "A")
 _STRUCT_HYPHEN_WARD_RE = re.compile(r"^([A-Z][A-Z .']*?)\s*-\s*(\d+)-([A-Z])$")
 
+# Shapefile side, OH Cuyahoga (2026-10-31, the town names became codes):  "BEHT01A" → ("BEHT", "1", "A"),
+# "BCHWD00A" → ("BCHWD", "0", "A"). Exactly two ward digits, so a plain "PCT12" doesn't parse.
+_STRUCT_SHP_FUSED_RE = re.compile(r"^([A-Z]+?)(\d{2})([A-Z])$")
+
 # A leading sequence number, OH Summit's ENR "001 AKRON 1-A" / "316 BATH TWP A": left on, every precinct was its
 # own group ("001 AKRON", "002 AKRON", ...) and no group could pair with the shapefile's "AK".
 _STRUCT_SEQ_RE = re.compile(r"^\d{1,3}\s+(?=[A-Z])")
@@ -114,7 +118,7 @@ def _parse_structural(name: str) -> tuple[str, str | None, str | None]:
     """
     name = name.strip()
     for text in dict.fromkeys((_STRUCT_SEQ_RE.sub("", name), name)):     # without the sequence number first
-        for pat in (_STRUCT_HYPHEN_WARD_RE, _STRUCT_RPT_RE, _STRUCT_SHP_RE):
+        for pat in (_STRUCT_HYPHEN_WARD_RE, _STRUCT_RPT_RE, _STRUCT_SHP_RE, _STRUCT_SHP_FUSED_RE):
             m = pat.match(text)
             if m:
                 return m.group(1).strip(), str(int(m.group(2))), m.group(3)
@@ -174,7 +178,82 @@ def _groups_compatible(rpt_group: str, shp_group: str) -> bool:
     if not a or not b:
         return False
     short, long_ = (a, b) if len(a) <= len(b) else (b, a)
-    return short[0] == long_[0] and _is_subsequence(short, long_)
+    return (short[0] == long_[0] and _is_subsequence(short, long_)) or _abbrev_score(rpt_group, shp_group) is not None
+
+
+def _abbrev_score(rpt_group: str, shp_group: str) -> int | None:
+    """How well the shorter group name abbreviates the longer: the most of its letters that can land on the start of
+    a word of the longer, or None if it isn't an abbreviation of it (same first letter, letters in order). A trailing
+    V may stand for an unwritten "Village" (OH Cuyahoga's "HVV" / "HUNTING VALLEY", "SHV" / "SEVEN HILLS").
+    Picks the town among several with the same ward set: "MPHT" is MAPLE HEIGHTS, not MAYFIELD HEIGHTS (no P);
+    "HHV" scores 2 on HIGHLAND HILLS (H-ighland H-ills) and "BHV" 2 on BROOKLYN HEIGHTS, 1 on BRATENAHL.
+    """
+    a = re.sub(r"[^a-z ]", "", rpt_group.lower()).split()
+    b = re.sub(r"[^a-z ]", "", shp_group.lower()).split()
+    if not a or not b:
+        return None
+    code, words = ("".join(a), b) if len("".join(a)) <= len("".join(b)) else ("".join(b), a)
+    text = "".join(words)
+    starts, pos = set(), 0
+    for w in words:
+        starts.add(pos)
+        pos += len(w)
+    # The V is unwritten only when the name gives no place type: OH Summit's "NFLV" is NORTHFIELD VILL, not
+    # NFLD CTR TWP
+    unwritten_v = code.endswith("v") and len(code) > 2 and not set(words) & {"twp", "township", "city", "vill", "village"}
+    for c in dict.fromkeys((code, code[:-1] if unwritten_v else code)):
+        if c[0] != text[0]:
+            continue
+        # best[j]: most word starts for the letters placed so far, the last one at text[j]
+        best = [1 if j == 0 else None for j in range(len(text))]
+        for ch in c[1:]:
+            nxt, run = [None] * len(text), None
+            for j in range(len(text)):
+                if run is not None and text[j] == ch:
+                    nxt[j] = run + (j in starts)
+                if best[j] is not None and (run is None or best[j] > run):
+                    run = best[j]
+            best = nxt
+        hits = [v for v in best if v is not None]
+        if hits:
+            return max(hits)
+    return None
+
+
+_EXACT_ASSIGNMENT_MAX = 12
+
+
+def _best_assignment(scores: list[list[tuple]], allowed: list[list[bool]]) -> list[tuple[int, int]]:
+    """One-to-one (row, column) pairs: the most pairs, then the highest summed score (tuples add element-wise).
+
+    Exact for up to _EXACT_ASSIGNMENT_MAX columns; greedy best-first above that. Greedy took the first of two equal
+    scores: OH Cuyahoga's "MAPLE HEIGHTS" took "MAHT" (an abbreviation of both), leaving MAYFIELD HEIGHTS "MPHT".
+    """
+    n_r, n_s = len(scores), len(scores[0]) if scores else 0
+    if n_s > _EXACT_ASSIGNMENT_MAX:
+        pairs = sorted(((scores[ri][si], ri, si) for ri in range(n_r) for si in range(n_s) if allowed[ri][si]),
+                       reverse=True)
+        used_r, used_s, out = set(), set(), []
+        for _, ri, si in pairs:
+            if ri not in used_r and si not in used_s:
+                used_r.add(ri)
+                used_s.add(si)
+                out.append((ri, si))
+        return out
+    width = len(scores[0][0]) if n_s else 0
+    best = {0: ((0,) + (0,) * width, [])}          # mask of used columns -> (count, *score sums), pairs
+    for ri in range(n_r):
+        nxt = dict(best)                                # this row left unpaired
+        for mask, (val, pairs) in best.items():
+            for si in range(n_s):
+                if mask & (1 << si) or not allowed[ri][si]:
+                    continue
+                v = (val[0] + 1,) + tuple(a + b for a, b in zip(val[1:], scores[ri][si]))
+                m = mask | (1 << si)
+                if m not in nxt or v > nxt[m][0]:
+                    nxt[m] = (v, pairs + [(ri, si)])
+        best = nxt
+    return max(best.values(), key=lambda x: x[0])[1]
 
 
 def _structural_match(
@@ -269,31 +348,19 @@ def _structural_match(
         if len(rgroups) != len(sgroups):
             continue
 
-        # Build cost matrix using fuzzy scores and find best 1:1 assignment
-        scores: list[list[float]] = []
+        # Score each pairing: how well one name abbreviates the other first, then fuzzy similarity. Fuzzy alone paired
+        # OH Cuyahoga's codes by chance: "BAY VILLAGE", "BROOK PARK", "PARMA HEIGHTS" all have the ward set of
+        # "BAYV", "BRPK", "PAHT"
+        scores: list[list[tuple]] = []
         for rg in rgroups:
             row_scores = []
             for sg in sgroups:
-                row_scores.append(fuzz.ratio(rg.lower(), sg.lower()))
+                ab = _abbrev_score(rg, sg)
+                row_scores.append((-1 if ab is None else ab, fuzz.ratio(rg.lower(), sg.lower())))
             scores.append(row_scores)
 
-        # Greedy assignment: pick best score, assign, remove both
-        used_r: set[int] = set()
-        used_s: set[int] = set()
-        pairs: list[tuple[int, int, float]] = []
-        for ri, rg in enumerate(rgroups):
-            for si, sg in enumerate(sgroups):
-                if len(rset) > 1 or _groups_compatible(rg, sg):
-                    pairs.append((ri, si, scores[ri][si]))
-        pairs.sort(key=lambda x: x[2], reverse=True)
-
-        assignments: list[tuple[str, str]] = []
-        for ri, si, score in pairs:
-            if ri in used_r or si in used_s:
-                continue
-            used_r.add(ri)
-            used_s.add(si)
-            assignments.append((rgroups[ri], sgroups[si]))
+        allowed = [[len(rset) > 1 or _groups_compatible(rg, sg) for sg in sgroups] for rg in rgroups]
+        assignments = [(rgroups[ri], sgroups[si]) for ri, si in _best_assignment(scores, allowed)]
 
         for rg, sg in assignments:
             matched_shp.add(sg)
@@ -301,6 +368,32 @@ def _structural_match(
                 shp_name = shp_groups[sg].get(suffix)
                 if shp_name:
                     mapping[rpt_name] = shp_name
+
+    # Pass 3: ward sets that nearly agree, when one name abbreviates the other -- OH Cuyahoga's "CLEVELAND" has 254
+    # precincts, the shapefile's "CLEVE" 253. Only the suffixes both have are matched.
+    done_rpt = {g for g in rpt_groups if any(n in mapping for n in rpt_groups[g].values())}
+    pairs3 = []
+    for rg, rsuffixes in rpt_groups.items():
+        if rg in done_rpt or len(rsuffixes) < 2:
+            continue
+        rset = set(rsuffixes)
+        for sg, ssuffixes in shp_groups.items():
+            if sg in matched_shp or len(ssuffixes) < 2:
+                continue
+            jac = len(rset & set(ssuffixes)) / len(rset | set(ssuffixes))
+            ab = _abbrev_score(rg, sg)
+            if jac >= 0.8 and ab is not None:
+                pairs3.append((jac, ab, rg, sg))
+    pairs3.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    for _, _, rg, sg in pairs3:
+        if rg in done_rpt or sg in matched_shp:
+            continue
+        done_rpt.add(rg)
+        matched_shp.add(sg)
+        for suffix, rpt_name in rpt_groups[rg].items():
+            shp_name = shp_groups[sg].get(suffix)
+            if shp_name:
+                mapping[rpt_name] = shp_name
 
     # Apply mappings to rows
     for rpt_name, shp_name in mapping.items():
