@@ -1904,6 +1904,10 @@ def match_precincts(
                 fill_val = uid_name_to_pct.get(fill_val, fill_val)
             _fill(r, fill_val, fips, "auto_single", 100)
 
+    # A city's / village's precinct is not the township's / town's of the same
+    # name (ported from 2026-pipeline crosswalk/matcher.py).
+    _correct_place_type(best_rows, shapefile_names, fips)
+
     # Last, after every run and every fill: a split precinct that landed on
     # some other precinct's number is a wrong answer, not a weak one.
     n_cleared = _refuse_sub_precinct_mismatch(best_rows)
@@ -1918,6 +1922,137 @@ def match_precincts(
     # PCT run won produces the "runs UID, shows PCT" apples-to-oranges bug.
     df.attrs["uid_run_won"] = uid_run_won
     return df
+
+
+_PLACE_TYPE_RE = re.compile(
+    r"^(?:(city|village|charter\s+township|township)\s+of\s+)?(.+?)"
+    r"(?:\s+(city|village|charter\s+township|township|town|twp))?\s*,\s*(.+)$",
+    re.I,
+)
+
+#: A Wisconsin-style label that puts the municipality's type IN FRONT:
+#: ``T. PLAINFIELD``, ``V Oregon Wds 1-4``, ``C. BERLIN``,
+#: ``Village of GENOA CITY Wards 1-5``, ``Town of CITY POINT Ward 1``.  The place
+#: must start with a letter, so ``T11 R4 WELS`` and ``C 101`` are not read as one.
+_REPORT_KIND_RE = re.compile(
+    r"^\s*(?:(t|v|c)\.?|(town|village|city)\s+of)\s+([a-z][a-z .'&-]*?)"
+    r"(?:\s+(?:wds?\.?|wards?|w)\s*\d.*)?\s*$",
+    re.I,
+)
+_REPORT_KIND_LETTER = {"t": "town", "v": "village", "c": "city"}
+
+
+def _report_place_kind(name: str) -> tuple[str, str] | None:
+    """``T. PLAINFIELD`` -> ``("town", "plainfield")``; None if no type prefix."""
+    m = _REPORT_KIND_RE.match(str(name))
+    if not m:
+        return None
+    kind = _REPORT_KIND_LETTER.get((m.group(1) or "").lower()) or m.group(2).lower()
+    place = re.sub(r"\s+", " ", m.group(3)).strip().lower()
+    return (kind, place) if place else None
+
+
+def _kind_canon(kind: str) -> str:
+    """A Wisconsin town and a Michigan township are the same kind of place here."""
+    return "township" if kind in ("town", "township", "twp", "charter township") else kind
+
+
+def _place_parts(name: str) -> tuple[str, str, str] | None:
+    """``Kalamazoo City, Precinct 2`` -> ``("city", "kalamazoo", "precinct 2")``."""
+    m = _PLACE_TYPE_RE.match(str(name).strip())
+    if not m:
+        return None
+    kind = (m.group(1) or m.group(3) or "").lower()
+    kind = "township" if "t" in kind and kind != "city" else kind
+    return kind, m.group(2).strip().lower(), re.sub(r"\s+", " ", m.group(4)).strip().lower()
+
+
+def _correct_place_type(rows: list[dict], shapefile_names: list[str], fips: str) -> int:
+    """A city's precinct is not the township of the same name's precinct.
+
+    Normalizing strips the place type, so ``Kalamazoo City, Precinct 2`` matched
+    ``Kalamazoo Township, Precinct 2`` at 100%.  When the report names a type, the
+    match has a different one, and the shapefile holds that place and number with
+    the type the report named, the match moves there.
+    """
+    by_key: dict[tuple[str, str, str], list[str]] = {}
+    for pct in shapefile_names:
+        parts = _place_parts(pct)
+        if parts:
+            by_key.setdefault(parts, []).append(pct)
+    moved = 0
+    for row in rows:
+        matched = row.get("pct_matched")
+        rep = _place_parts(row.get("precinct_report", ""))
+        if not rep or not rep[0]:
+            continue
+        # A row left blank usually lost its polygon to a wrong-type claim, the
+        # same defect from the other side.
+        shp = _place_parts(matched) if matched else None
+        if matched and (not shp or rep[0] == shp[0]):
+            continue
+        hits = by_key.get(rep, [])
+        if len(hits) == 1:
+            _fill(row, hits[0], fips, "place_type", 98)
+            moved += 1
+    return moved + _correct_prefixed_place_type(rows, shapefile_names, fips)
+
+
+def _correct_prefixed_place_type(rows: list[dict], shapefile_names: list[str], fips: str) -> int:
+    """A town's results never land on the village of the same name.
+
+    Wisconsin reports put the type in front (``T. PLAINFIELD``), the shapefile
+    after it (``Plainfield Town, Ward 1``).  Normalizing drops "Village" but not
+    "Town", so ``T. PLAINFIELD`` scored closer to ``Plainfield Village, Ward 1``
+    and Waushara's and Dane's towns and villages were written swapped
+    (found 2026-11-29).
+
+    A row whose report names a type and whose polygon is the same place with a
+    different type moves to that place's polygon of the report's type with the
+    same ward part.  Failing that it is cleared, since a wrong polygon is worse
+    than none, and like any blank row of a typed report it then takes the
+    unclaimed polygon of its own place and type whose ward numbers are the
+    report's ("V Oregon Wds 1-4" -> "Oregon Village, Wards 1-4"), or the only
+    one when the report gives no numbers ("T. Balsam Lake").
+    """
+    def parts_of(pct: str):
+        # "Clayton Town (Polk County), Ward 1": the county note is not the place.
+        return _place_parts(re.sub(r"\s*\([^)]*\)", "", str(pct)))
+
+    by_place: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for pct in shapefile_names:
+        parts = parts_of(pct)
+        if parts and parts[0]:
+            by_place.setdefault((_kind_canon(parts[0]), parts[1]), []).append((parts[2], pct))
+    if not by_place:
+        return 0
+    changed = 0
+    for row in rows:
+        rep = _report_place_kind(row.get("precinct_report", ""))
+        if not rep:
+            continue
+        kind, place = _kind_canon(rep[0]), rep[1]
+        matched = row.get("pct_matched")
+        if matched:
+            shp = parts_of(matched)
+            if not shp or not shp[0] or shp[1] != place or _kind_canon(shp[0]) == kind:
+                continue
+            hits = [p for rest, p in by_place.get((kind, place), []) if rest == shp[2]]
+            if len(hits) == 1:
+                _fill(row, hits[0], fips, "place_type", 98)
+                changed += 1
+                continue
+            row.update(_empty_row(row["precinct_report"], fips,
+                                  notes=f"refused {matched!r}: a {shp[0]}, the report names a {rep[0]}"))
+            changed += 1
+        claimed = {r.get("pct_matched") for r in rows if r.get("pct_matched")}
+        nums = re.findall(r"\d+", str(row["precinct_report"]))
+        own = [p for rest, p in by_place.get((kind, place), [])
+               if p not in claimed and (re.findall(r"\d+", rest) == nums or not nums)]
+        if len(own) == 1:
+            _fill(row, own[0], fips, "place_type", 95)
+            changed += 1
+    return changed
 
 
 def _match_by_scope(
