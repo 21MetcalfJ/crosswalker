@@ -4,27 +4,42 @@ Standalone local web app for crosswalking election results (CSV) to precinct
 boundaries (shapefile). Upload both files, map columns, review the automated
 matches, and export a GeoPackage with geometry plus results attributes.
 
-## Install
+## Install (any computer)
 
-Requires Python 3.10+.
+Needs Python 3.10–3.13 ([python.org](https://www.python.org/downloads/); on
+Windows tick "Add python.exe to PATH"). Nothing else: no Node, no GDAL, no
+compiler, no admin rights.
 
 ```bash
-pip install -e .
+git clone https://github.com/21MetcalfJ/crosswalker.git
+cd crosswalker
 ```
 
-That pulls FastAPI, GeoPandas, Shapely, Fiona, pandas, RapidFuzz, and Uvicorn.
-The compiled frontend ships in `frontend_dist/` — no Node toolchain needed to
-run the app.
+Then, once:
+
+| Windows | macOS / Linux |
+|---|---|
+| double-click `setup.bat` | `sh setup.sh` |
+
+Setup makes a private environment in `.venv\` inside the folder and installs
+the packages in `requirements.txt` there, prebuilt wheels only, so nothing on
+the rest of the computer changes. It takes a couple of minutes. Delete `.venv`
+to undo it.
+
+The compiled frontend ships in `frontend_dist/`, so the app runs straight from
+the clone.
 
 ## Run
 
-```bash
-python -m crosswalker              # starts on http://localhost:8766
-python -m crosswalker --port 9000  # custom port
-python -m crosswalker --no-browser # don't auto-open the browser
-```
+| Windows | macOS / Linux |
+|---|---|
+| double-click `start.bat` | `sh start.sh` |
 
-On Windows you can also double-click `start.bat`.
+The app opens at http://localhost:8766. Options pass through:
+`start.bat --port 9000`, `start.bat --no-browser`.
+
+If you already have the packages in your own Python, `python -m crosswalker`
+works too (`pip install -e .` installs them).
 
 ## Workflow
 

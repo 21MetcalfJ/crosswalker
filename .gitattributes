@@ -1,0 +1,3 @@
+# Windows batch files must be CRLF; shell scripts LF, whatever the cloning machine's git settings.
+*.bat text eol=crlf
+*.sh  text eol=lf

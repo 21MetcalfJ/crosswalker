@@ -23,3 +23,6 @@ Thumbs.db
 
 # pytest
 .pytest_cache/
+
+# Local Python environment made by setup.bat / setup.sh
+.venv/

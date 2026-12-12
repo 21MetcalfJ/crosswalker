@@ -7,15 +7,19 @@ name = "crosswalker"
 version = "0.1.0"
 description = "Crosswalk election results (CSV) to precinct boundaries (shapefile)"
 requires-python = ">=3.10"
+# Keep in step with requirements.txt (what setup.bat / setup.sh install).
+# pyogrio (bundled GDAL) does the file I/O; fiona was never imported.
 dependencies = [
-    "fastapi>=0.100",
-    "uvicorn[standard]>=0.20",
-    "geopandas>=0.14",
-    "pandas>=2.0",
-    "rapidfuzz>=3.0",
-    "shapely>=2.0",
-    "fiona>=1.9",
-    "python-multipart>=0.0.6",
+    "fastapi>=0.110,<1",
+    "uvicorn>=0.27,<1",
+    "python-multipart>=0.0.9",
+    "pandas>=2.0,<3",
+    "numpy>=1.26,<3",
+    "geopandas>=1.0,<2",
+    "shapely>=2.0,<3",
+    "pyogrio>=0.8,<1",
+    "pyproj>=3.6,<4",
+    "rapidfuzz>=3.0,<4",
 ]
 
 [project.optional-dependencies]
