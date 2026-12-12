@@ -28,9 +28,13 @@ logger = logging.getLogger(__name__)
 
 # Heuristic for "total" columns: ends with T, Tot, or Total after a
 # lowercase-to-uppercase boundary, e.g. G24PreT, votes_total.
-_TOTAL_COL_RE = re.compile(
-    r"(?:Tot(?:al)?|_total|_tot|T)$", re.IGNORECASE,
-)
+#
+# 🔑 The bare ``T`` is a capital after a lowercase letter or digit, never any final "t".
+# Read case-insensitively it took every candidate whose name ends in t: Jackson County
+# MO's ``sldl_35_Michael Scott`` and ``congress_6_Andy Maidment`` (2026-11-15) were each
+# treated as a race total and given the whole county's absentee allocation, ~247,000
+# votes apiece.
+_TOTAL_COL_RE = re.compile(r"(?:(?i:_?tot(?:al)?)|(?<=[a-z0-9])T)$")
 
 
 def _hamilton_round(raw_values: list[float], target_total: int) -> list[int]:

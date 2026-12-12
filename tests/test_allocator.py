@@ -441,3 +441,10 @@ def test_verification_invariants():
         assert (alloc[col] >= 0).all(), (
             f"Invariant 3 failed for {col}"
         )
+
+
+def test_a_candidate_whose_name_ends_in_t_is_not_a_total():
+    """Jackson County MO, 2026-11-15: ``sldl_35_Michael Scott`` read as a race total took the
+    county's whole absentee allocation, ~247,000 votes."""
+    for col in ("sldl_35_Michael Scott", "congress_6_Andy Maidment", "Pratt", "Elliott"):
+        assert _is_total_col(col) is False

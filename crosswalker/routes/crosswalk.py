@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Request
 
-from crosswalker.matcher import match_precincts
+from crosswalker.matcher import attach_sub_polygons, match_precincts
 
 router = APIRouter()
 
@@ -36,6 +36,15 @@ def _emit_pct_to_uid(
     out: dict[str, list[str]] = {}
     for uid_name, pct in uid_name_to_pct.items():
         out.setdefault(pct, []).append(uid_name)
+    return out
+
+
+def _with_sub_polygons(result_df, shapefile_names: list[str], fips: str):
+    """Give each precinct the polygon pieces the shapefile draws separately (UT ``02HOWL`` +
+    ``02HOWL:M``), as 2026-pipeline's county matching does; the match run's attrs are kept."""
+    attrs = dict(result_df.attrs)
+    out = attach_sub_polygons(result_df, shapefile_names, fips)
+    out.attrs.update(attrs)
     return out
 
 
@@ -181,6 +190,7 @@ def run_crosswalk(request: Request):
                 unique_ids = shp_uids_by_county.get(county_key)
                 result_df = match_precincts(report_names, shapefile_names, fips=fips, unique_ids=unique_ids, uid_name_to_pct=uid_name_to_pct)
                 uid_run_won = bool(result_df.attrs.get("uid_run_won", False))
+            result_df = _with_sub_polygons(result_df, shapefile_names, fips)
             rows = [_row_from_matcher(r) for r in result_df.to_dict(orient="records")]
 
             # Only expose UID labels when we actually matched on UIDs.
@@ -239,6 +249,7 @@ def run_crosswalk(request: Request):
             shapefile_names = pct_unique
             result_df = match_precincts(report_names, shapefile_names, fips=fips)
 
+        result_df = _with_sub_polygons(result_df, shapefile_names, fips)
         rows = [_row_from_matcher(r) for r in result_df.to_dict(orient="records")]
 
         pct_to_uid = _emit_pct_to_uid(uid_name_to_pct, uid_run_won, uses_uid)

@@ -144,7 +144,7 @@ def _make_suffix(ward: str | None, letter: str | None) -> str | None:
 
 _EXACT_LIKE_METHODS = {
     "exact_uid", "exact_pct", "normalized_uid", "normalized_pct",
-    "auto_single", "prefix_match", "suffix_match", "numeric_id",
+    "auto_single", "prefix_match", "suffix_match", "concatenated_id", "numeric_id",
     "structural_id",
 }
 
@@ -430,7 +430,7 @@ _STRIP_WORDS_RE = re.compile(
     # Voting District") whose results say "Collyer Township", and stripping
     # only "district" left a "voting" that blocked every normalized match.
     r"\b(voting\s+districts?|vtd"
-    r"|precinct|pct|prec|ward|district|dist|township|twp|twps|county|city"
+    r"|precinct|pct|prec|ward|district|dist|township|twp|twps|twsp|county|city"
     r"|borough|boro|plantation|plt|heights|hts|village|vlg"
     r"|election|suppressed"
     r"|no\.?|number|nb)\b",
@@ -441,6 +441,9 @@ _LEADING_ZEROS_RE = re.compile(r"\b0+(\d)")
 # Sequence-number prefix: 1-3 digits followed by whitespace or a hyphen
 # (when 3+ word chars follow) at the start of the name.
 _SEQ_PREFIX_RE = re.compile(r"^\d{1,3}(?:\s+(?=\S)|-(?=\w{3}))")
+
+#: "<sequence>-<precinct number>-<PLACE>", CA San Diego: "0001-100000-SAN PASQUAL" -> ("100000", "SAN PASQUAL").
+_SEQ_ID_PLACE_RE = re.compile(r"^\d{1,4}-(\d{3,})-([A-Za-z][A-Za-z .'/&-]*)$")
 
 _ORDINAL_RE = re.compile(r"(\d+)(?:st|nd|rd|th)\b", re.IGNORECASE)
 
@@ -561,13 +564,73 @@ def _normalize_name(s: str) -> str:
     s = _LEADING_ZEROS_RE.sub(r"\1", s)         # strip leading zeros
     s = re.sub(r"(\d)\s+d\s+(\d)", r"\1 \2", s)  # "d" between digits (district abbrev)
     s = re.sub(r"([a-z])\s+d\s+(\d)", r"\1 \2", s)  # "d" after name before digit
-    s = re.sub(r"([a-z])\s+0\s+(\d)", r"\1 \2", s)  # placeholder 0 between name+digit
+    # Placeholder 0 between a name and a number ("smith 0 5").  A WORD, not a
+    # letter: TX Dallas "32A0-01" is precinct 32A0 split 01, and reading its 0
+    # as a placeholder made it "32A1", a confident wrong answer.
+    s = re.sub(r"\b([a-z]{2,})\s+0\s+(\d)", r"\1 \2", s)
     s = re.sub(r"\be\b", "east", s)             # bare single-letter compass
     s = re.sub(r"\bn\b", "north", s)
     s = re.sub(r"\bs\b", "south", s)
     s = re.sub(r"\bw\b", "west", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s
+
+
+_DIGIT_RUN_RE = re.compile(r"\d+")
+
+#: Words that say what kind of piece a precinct is, not which one.
+_NON_DISTINCTIVE = frozenset({
+    "exclave", "enclave", "part", "rural", "split", "of", "the", "and", "x",
+})
+
+
+def _name_words(name: str) -> set[str]:
+    """A name's distinctive words: alphabetic, two letters or more, after normalizing.
+
+    A token glued to digits is a code, not a word: Maricopa's UNIQUE_IDs are
+    ``MC0001``, and reading ``MC`` as a place blanked 935 correct rows.
+    """
+    words_only = " ".join(
+        t for t in re.split(r"[^0-9A-Za-z']+", str(name)) if t and not re.search(r"\d", t)
+    )
+    return {
+        t for t in _normalize_name(words_only).split()
+        if t.isalpha() and len(t) > 1 and t not in _NON_DISTINCTIVE
+    }
+
+
+def _words_agree(a: str, b: str) -> bool:
+    """Same word, one a prefix of the other, or one an abbreviation of the other
+    (``cin``/``cincinnati``, ``mtn``/``mountain``)."""
+    if a == b or a.startswith(b) or b.startswith(a):
+        return True
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    return short[0] == long_[0] and _is_subsequence(short, long_)
+
+
+def _names_contradict(report: str, candidate: str) -> bool:
+    """Both names carry place words and no word of one agrees with any of the other.
+
+    A shared number is no evidence when the words disagree: ID Custer reports
+    ``001 Challis`` and ``004 Round Valley II`` -- the leading number is a
+    sequence number, and numeric_id read it as the precinct, sending Challis to
+    ``Round Valley 1`` and Round Valley to ``Challis 1`` (16 rows across two
+    elections, all at 95).  AR St. Francis ``FC Ward 1`` (Forrest City) took
+    ``01 - Hughes Ward 1`` the same way.
+    """
+    wa, wb = _name_words(report), _name_words(candidate)
+    if not wa or not wb:
+        return False
+    return not any(_words_agree(x, y) for x in wa for y in wb)
+
+
+_LEADING_NUMBER_RE = re.compile(
+    r"^\W*(?:(?:precinct|pct|prec|ward|no|number)\.?\s*)*#?\s*\d", re.I)
+
+
+def _leads_with_number(name: str) -> bool:
+    """``001 Challis``, ``Pct 2 - FC/JF`` lead with their number; ``Challis 1`` doesn't."""
+    return bool(_LEADING_NUMBER_RE.match(str(name)))
 
 
 def _extract_numeric_id(s: str) -> str | None:
@@ -888,6 +951,46 @@ def _place_and_numbers(name: str) -> tuple[tuple[str, ...], tuple[int, ...]] | N
 
 #: A shapefile label that is only ``ward/precinct``: KS Shawnee ``"12/93"``.
 _WARD_SLASH_RE = re.compile(r"^\s*(\d{1,2})\s*/\s*(\d{1,2})\s*$")
+_WARD_HYPHEN_RE = re.compile(r"^\s*(?:precinct|pct)?\s*(\d{1,2})\s*-\s*(\d{1,2})\s*$", re.I)
+
+
+def _fused_digits(name: str) -> str:
+    nums = re.findall(r"\d+", name)
+    return nums[0].lstrip("0") if len(nums) == 1 else ""
+
+
+def _place_words_numbers(norm: str) -> tuple[tuple[str, ...], tuple[int, ...]]:
+    """A normalized name's words and its numbers, each in order."""
+    toks = norm.split()
+    return (tuple(t for t in toks if t.isalpha()),
+            tuple(int(t) for t in toks if t.isdigit()))
+
+
+def _place_numbers_fit(rep: tuple, cand: tuple) -> bool:
+    """Same numbers in the same order, and every report word in the candidate.
+
+    A single report letter may stand for a candidate word it begins: NJ Essex
+    writes Newark's Central ward as "C".  The candidate may carry words the
+    report leaves out ("Town", "ED"), which is why this is not an exact method.
+    """
+    (rw, rn), (cw, cn) = rep, cand
+    if not rn or rn != cn or not any(len(w) >= 3 for w in rw):
+        return False
+    free = list(cw)
+    for w in rw:
+        if w in free:
+            free.remove(w)
+            continue
+        if len(w) == 1:
+            hit = next((c for c in free if len(c) > 1 and c.startswith(w)), None)
+            if hit is not None:
+                free.remove(hit)
+                continue
+        return False
+    # A letter left over on the candidate is a unit marker the report didn't
+    # use: KS Crawford's "Pittsburg 1p-2w" is precinct 1 of ward 2, the reverse
+    # of the report's "Ward 1 Precinct 2".
+    return all(len(c) > 1 for c in free)
 
 
 def _fused_ward_precinct(name: str) -> tuple[int, int] | None:
@@ -1062,11 +1165,20 @@ def _match_against_candidates(
     # "W/P" candidates by (ward, precinct); a duplicate key is dropped.
     _ws: dict[tuple[int, int], str | None] = {}
     for cv in candidate_values:
-        m = _WARD_SLASH_RE.match(cv)
+        # SD Minnehaha draws "Precinct 1-4" and reports "Precinct-0104".
+        m = _WARD_SLASH_RE.match(cv) or _WARD_HYPHEN_RE.match(cv)
         if m:
             k = (int(m.group(1)), int(m.group(2)))
             _ws[k] = None if k in _ws and _ws[k] != cv else cv
     ward_slash_to_orig = {k: v for k, v in _ws.items() if v is not None}
+    # A candidate that IS the fused number ("0104", "Precinct 104") means the
+    # report is that precinct, not ward 1 precinct 4.
+    plain_numbers = {
+        n.lstrip("0") for n in norm_pct_list if n.replace(" ", "").isdigit() and " " not in n
+    }
+
+    # Place words and numbers, for stage 5.95.
+    _place_index = [_place_words_numbers(n) for n in norm_pct_list]
 
     rows = []
     for pct_report in report_precincts:
@@ -1101,6 +1213,17 @@ def _match_against_candidates(
         # 4. Normalized PCT
         if not row["pct_matched"] and norm_pct_rep in norm_to_orig and norm_to_orig[norm_pct_rep] is not None:
             _fill(row, norm_to_orig[norm_pct_rep], fips, "normalized_pct", 100)
+
+        # 4.05. "<sequence>-<precinct>-<PLACE>" read as "<Place> <precinct>": CA San Diego's results write
+        # "0100-111290-RHO PENASQUITOS" for the shapefile's "Rho Penasquitos 111290".  Left to fuzzy, the
+        # 4-digit sequence number pulled 150 of 2,241 onto a neighbouring precinct of the same place
+        # ("Rho Penasquitos 111120") or left them open.  Only a unique normalized hit counts.
+        if not row["pct_matched"]:
+            _m = _SEQ_ID_PLACE_RE.match(pct_report.strip())
+            if _m:
+                _swapped = _normalize_name(f"{_m.group(2)} {_m.group(1)}")
+                if _swapped in norm_to_orig and norm_to_orig[_swapped] is not None:
+                    _fill(row, norm_to_orig[_swapped], fips, "seq_id_place", 99)
 
         # 4.1. Normalized PCT, ambiguous only because normalization strips the
         # place type: KS Mitchell "Beloit Township" against both "Beloit City"
@@ -1160,13 +1283,32 @@ def _match_against_candidates(
         # "11/9".
         if not row["pct_matched"] and ward_slash_to_orig:
             _wp = _fused_ward_precinct(pct_report)
-            if _wp is not None and _wp in ward_slash_to_orig:
+            if (_wp is not None and _wp in ward_slash_to_orig
+                    and _fused_digits(pct_report) not in plain_numbers):
                 _fill(row, ward_slash_to_orig[_wp], fips, "fused_ward_precinct", 96)
 
         # 4.7. Numeric suffix match — one numeric ID is a suffix of the other
         if not row["pct_matched"] and norm_pct_rep and len(norm_pct_rep) >= 3:
             rep_digits = norm_pct_rep.replace(" ", "")
-            if rep_digits.isdigit():
+            # 🔑 The same digits, zeros kept, are the same ID written with or
+            # without its separator: TN Shelby reports "10-01" for "1001" and
+            # "02-10" for "0210".  Normalizing drops the zeros ("10 1",
+            # "2 10"), and the suffix pass below then skipped the candidate
+            # whose digits equal the report's and took "1101" and "1210"
+            # instead -- 15 confident wrong answers in one county.  When such
+            # a candidate exists it is the answer, or (if two) nothing is.
+            rep_raw = "".join(_DIGIT_RUN_RE.findall(pct_report))
+            same_digits = (
+                [i for i, cv in enumerate(candidate_values)
+                 if norm_pct_list[i].replace(" ", "").isdigit()
+                 and "".join(_DIGIT_RUN_RE.findall(cv)) == rep_raw]
+                if rep_digits.isdigit() else []
+            )
+            if len(same_digits) == 1:
+                _fill(row, candidate_values[same_digits[0]], fips, "concatenated_id", 95)
+            elif same_digits:
+                rep_digits = ""  # two candidates spell these digits: no guess
+            if not row["pct_matched"] and rep_digits.isdigit():
                 suffix_candidates: list[int] = []
                 for i, norm_cand in enumerate(norm_pct_list):
                     if not norm_cand or len(norm_cand) < 3:
@@ -1176,12 +1318,22 @@ def _match_against_candidates(
                         continue
                     if cand_digits == rep_digits:
                         continue
-                    shorter, longer = (
-                        (rep_digits, cand_digits)
+                    shorter, longer, longer_runs = (
+                        (rep_digits, cand_digits, norm_cand.split())
                         if len(rep_digits) <= len(cand_digits)
-                        else (cand_digits, rep_digits)
+                        else (cand_digits, rep_digits, norm_pct_rep.split())
                     )
-                    if len(shorter) >= 3 and longer.endswith(shorter):
+                    # 🔑 The suffix must be whole numbers of the longer label, not
+                    # the tail of one.  CO Adams writes a split precinct as
+                    # "142-25" (precinct 142, split 25): run together that is
+                    # "14225", which ends in "225" -- and five Adams rows went to
+                    # the wrong polygon that way (021-69 -> 169, 142-25 -> 225,
+                    # 161-41 -> 141; 2026-11-18 crosswalk review).  "1109" is one
+                    # number, so "109" still lines up with it.
+                    aligned = len(longer_runs) <= 1 or any(
+                        "".join(longer_runs[k:]) == shorter
+                        for k in range(1, len(longer_runs)))
+                    if len(shorter) >= 3 and longer.endswith(shorter) and aligned:
                         suffix_candidates.append(i)
                 if len(suffix_candidates) == 1:
                     _fill(
@@ -1209,6 +1361,27 @@ def _match_against_candidates(
                 if _hit is not None:
                     _fill(row, _hit, fips, "id_stripped_name", 96)
 
+        # 4.85. The mirror of 4.8: the leading code IS the polygon, and the
+        # shapefile leaves the place name off.  UT Wasatch "26-100 Heber City
+        # NW" is "26-100"; IA Wayne "A01 Allerton" is "A01".  Only a code of
+        # two parts or more: a bare leading number is a sequence number as
+        # often as a precinct (TN Henderson "6 Natchez Trace" is "4-6 ...").
+        if not row["pct_matched"]:
+            _head_hits: set[str] = set()
+            _first = pct_report.strip().split()[0] if pct_report.strip() else ""
+            _hk = _structural_key(_first) if _first else None
+            if _hk is not None and len(_hk) >= 2 and len(pct_report.split()) > 1:
+                _cand = lower_to_orig.get(_first.lower())
+                if _cand is not None and _structural_key(_cand) == _hk:
+                    _head_hits.add(_cand)
+            _split = _split_leading_structural_id(pct_report)
+            if _split is not None:
+                _hk = _structural_key(_split[0])
+                if _hk is not None and len(_hk) >= 2 and _hk in struct_to_orig:
+                    _head_hits.add(struct_to_orig[_hk])
+            if len(_head_hits) == 1:
+                _fill(row, _head_hits.pop(), fips, "leading_code", 94)
+
         # 4.9. One field of a multi-field reported label IS the shapefile name.
         # Like 4.8, this must run BEFORE numeric_id: IA Allamakee's
         # "Pct 1 - St Mary's Church - WL/HV" otherwise has its leading "1" read
@@ -1233,7 +1406,10 @@ def _match_against_candidates(
         # 5. Numeric ID — extract the precinct number from both sides
         if not row["pct_matched"] and numid_to_orig:
             report_nid = _extract_numeric_id(pct_report)
-            if report_nid and report_nid in numid_to_orig:
+            if (report_nid and report_nid in numid_to_orig
+                    and not (_names_contradict(pct_report, numid_to_orig[report_nid])
+                             and _leads_with_number(pct_report)
+                             != _leads_with_number(numid_to_orig[report_nid]))):
                 _fill(row, numid_to_orig[report_nid], fips, "numeric_id", 95)
 
         # 5.5. Structural ID — pure digit/letter/separator decomposition.
@@ -1303,6 +1479,21 @@ def _match_against_candidates(
             if len(_abbrev_hits) == 1:
                 _fill(row, candidate_values[_abbrev_hits[0]], fips,
                       "abbreviated_tokens", 90)
+
+        # 5.95. Place words and numbers in order.  NY Westchester reports
+        # "Yonkers Ward 02 01" for "Yonkers Ward 02 ED 01"; NJ Hudson
+        # "Guttenberg Ward 1 District 4" for "Guttenberg Town Ward 01 District
+        # 04".  Fuzzy's token_sort ignores order, read "02 01" as "01 02" and
+        # one-to-one then blanked both rows.  The numbers decide here, in
+        # order; exactly one candidate may fit.
+        # Not across a parenthesis: normalizing drops its contents, and CT
+        # Orange's "(District 2)" left only a room number to compare.
+        if not row["pct_matched"] and norm_pct_rep and "(" not in pct_report:
+            _rep_pn = _place_words_numbers(norm_pct_rep)
+            _pn_hits = [i for i, _c in enumerate(_place_index)
+                        if "(" not in candidate_values[i] and _place_numbers_fit(_rep_pn, _c)]
+            if len(_pn_hits) == 1:
+                _fill(row, candidate_values[_pn_hits[0]], fips, "place_numbers", 92)
 
         # 6 & 7. Fuzzy (skip when normalized name is too short — high false-positive risk)
         if not row["pct_matched"] and len(norm_pct_rep) >= 4:
@@ -1457,6 +1648,21 @@ def remap_pct_matched_to_shapefile_pct(
         matched = row.get("pct_matched", "")
         if not matched or row.get("match_method") == "admin_bucket":
             return row
+        if "|" in matched:
+            # An enumerated or consolidated match: each part is remapped on its own, and
+            # one part with no mapping clears the row rather than drop a polygon silently.
+            parts = [p for p in matched.split("|") if p]
+            if all(p in contested or p in uid_name_to_pct for p in parts):
+                pcts = [p if p in contested else uid_name_to_pct[p] for p in parts]
+                row["pct_matched"] = "|".join(pcts)
+                row["unique_id_matched"] = "|".join(f"{fips}-:-{p}" if fips else p for p in pcts)
+            else:
+                row["pct_matched"] = ""
+                row["unique_id_matched"] = ""
+                row["match_method"] = "none"
+                row["confidence"] = ""
+                row["notes"] = f"UID match {matched!r} has a part with no PCT mapping"
+            return row
         if matched in contested:
             # CA/Merced shape: another UID-name claims this same PCT, so
             # remapping would merge two distinct features. Keep the code,
@@ -1522,6 +1728,10 @@ def _refuse_sub_precinct_mismatch(rows: list[dict]) -> int:
         cand = [t.lstrip("0") or "0" for t in re.findall(r"\d+", matched)]
         if cand and base in cand:
             continue                       # matched its own base -- fine
+        # AR Sebastian "10F124.1" is a split of "10-F1-24": the base is the
+        # whole code before the dot, written without the separators.
+        if _compact(_label[:m.start(0)] + m.group(1)) == _compact(matched):
+            continue
         row["pct_matched"] = ""
         row["unique_id_matched"] = ""
         row["match_method"] = "none"
@@ -1737,6 +1947,197 @@ def match_precincts(
         ]
         return _to_df(rows)
 
+    # --- Enumerated names: one reported unit that lists several precincts ---
+    missing: dict[str, str] = {}
+    enumerated = _enumerated_matches(report_names, shapefile_names, missing)
+    if enumerated or missing:
+        df = _with_enumerated(
+            enumerated, report_names, shapefile_names, fips, unique_ids, uid_name_to_pct,
+            missing,
+        )
+    else:
+        df = _match_cascade(report_names, shapefile_names, fips, unique_ids, uid_name_to_pct)
+    return _leftover_patterns(df, shapefile_names, fips)
+
+
+# --- Leftover rewordings (Ohio 2026 general, 2026-11-22) ------------------------------------------
+# Names the cascade leaves open (or only fuzzy-matches) that the report and the shapefile word
+# differently but agree on exactly.  Each rule must point to one free shapefile name, and no other
+# reported name may point to it; otherwise the row is left as the cascade had it.
+#   reordered     Greene  "002 BEAVERCREEK"         BEAVERCREEK 002   (same words, other order)
+#   code_dropped  Scioto  "PORTSMOUTH 3-D 0010"     PORTSMOUTH 3-D    (a zero-padded code appended)
+#   abbreviated   Wayne   "15-01-Woo 1A"            WOOSTER CITY 1-A  (code, the place cut short,
+#                                                                     its number and letter)
+#   first_place   Morgan  "Bristol 3"               BRISTOL/MANCHESTER (a combined precinct by its
+#                                                                     first place; numberless shapefile)
+
+_LP_TYPES = {"twp", "township", "city", "village", "vlg", "vil", "town", "boro", "borough"}
+
+
+def _lp_tokens(name: str) -> list[str]:
+    return sorted(str(int(t)) if t.isdigit() else t for t in re.findall(r"[a-z]+|\d+", str(name).lower()))
+
+
+def _lp_number_letter(text: str) -> tuple[str, str] | None:
+    """The first precinct number and the letter joined to it ("4A", "4-A"); a word after it
+    ("4 D-Town", "2 CRESTON") is not a letter."""
+    m = re.search(r"(?<![\w-])(\d+)(?:-?([A-Za-z]))?(?=\s|$)", text)
+    return (str(int(m.group(1))), (m.group(2) or "").lower()) if m else None
+
+
+def _lp_is_abbreviation(abbr: str, place: str) -> bool:
+    if len(abbr) < 2 or not place or abbr[0] != place[0]:
+        return False
+    if place.startswith(abbr):
+        return True
+    it = iter(place)
+    return all(ch in it for ch in abbr)    # its letters in order: "Wst" in "wooster", "EU" in "eastunion"
+
+
+def _lp_rule_hits(rep: str, cands: list[str]) -> tuple[str, list[str]]:
+    toks = _lp_tokens(rep)
+    hits = [c for c in cands if _lp_tokens(c) == toks]
+    if hits:
+        return "reordered", hits
+    m = re.match(r"^(.*\S)\s+0\d{2,}$", rep.strip())
+    if m:
+        base = _lp_tokens(m.group(1))
+        hits = [c for c in cands if _lp_tokens(c) == base]
+        if hits:
+            return "code_dropped", hits
+    m = re.match(r"^\d+(?:-\d+)+-\s*([A-Za-z]{2,})\.?\s+(\d.*)$", rep.strip())
+    if m:
+        abbr, key = m.group(1).lower(), _lp_number_letter(m.group(2))
+        hits = []
+        for c in cands:
+            n = re.search(r"\d", c)
+            if not n or key is None:
+                continue
+            place = "".join(w for w in re.findall(r"[a-z]+", c[:n.start()].lower()) if w not in _LP_TYPES)
+            if _lp_number_letter(c[n.start():]) == key and _lp_is_abbreviation(abbr, place):
+                hits.append((c, place.startswith(abbr)))
+        # a place the abbreviation starts beats one it only threads through: "Ca" is CANAAN, not
+        # CHIPPEWA; "Con" is CONGRESS, not CLINTON
+        if any(p for _, p in hits):
+            hits = [(c, p) for c, p in hits if p]
+        if hits:
+            return "abbreviated", [c for c, _ in hits]
+    words = {w for w in _normalize_name(re.sub(r"\d+(\.\d+)?", " ", rep)).split()} - _LP_TYPES - {"and"}
+    if words:
+        hits = []
+        for c in cands:
+            if re.search(r"\d", c):
+                continue
+            parts = [set(_normalize_name(p).split()) - _LP_TYPES for p in c.split("/")]
+            union = set().union(*parts)
+            if parts[0] and parts[0] <= words <= union:
+                hits.append(c)
+        if hits:
+            return "first_place", hits
+    # Greene: the same precinct number, the place spelled out on one side and cut short on the
+    # other ("405 CEDARVILLE VILLAGE" / CEDAR VLG 405, "430 SPRING VALLEY VILLAGE" / SPG VLY VLG 430)
+    nums = re.findall(r"\d+", rep)
+    if len(nums) == 1:
+        place = "".join(w for w in re.findall(r"[a-z]+", rep.lower()) if w not in _LP_TYPES)
+        hits = []
+        for c in cands:
+            cn = re.findall(r"\d+", c)
+            if len(cn) != 1 or int(cn[0]) != int(nums[0]):
+                continue
+            cp = "".join(w for w in re.findall(r"[a-z]+", c.lower()) if w not in _LP_TYPES)
+            if (cp and place and (_lp_is_abbreviation(cp, place) or _lp_is_abbreviation(place, cp)
+                                  or (len(cp) >= 4 and len(place) >= 4 and cp[:4] == place[:4]))):
+                hits.append(c)
+        if hits:
+            return "numbered_place", hits
+    return "", []
+
+
+def _leftover_patterns(df: pd.DataFrame, shapefile_names: list[str], fips: str) -> pd.DataFrame:
+    if df.empty or "match_method" not in df.columns:
+        return df
+    rows = df.to_dict("records")
+    soft = {"none", "", None, "fuzzy_uid", "fuzzy_pct"}
+    held = {p for r in rows if r.get("match_method") not in soft
+            for p in str(r.get("pct_matched") or "").split("|") if p}
+    free = [s for s in shapefile_names if s not in held]
+    proposals: dict[int, tuple[str, str]] = {}
+    for i, r in enumerate(rows):
+        if r.get("match_method") not in soft:
+            continue
+        method, hits = _lp_rule_hits(str(r.get("precinct_report") or ""), free)
+        if len(hits) == 1:
+            proposals[i] = (hits[0], method)
+    targets = [t for t, _ in proposals.values()]
+    sure = {i: p for i, p in proposals.items() if targets.count(p[0]) == 1}
+    if not sure:
+        return df
+    taken = {t for t, _ in sure.values()}
+    for i, r in enumerate(rows):
+        if i in sure:
+            pct, method = sure[i]
+            _fill(r, pct, fips, method, 97)
+        elif r.get("match_method") in ("fuzzy_uid", "fuzzy_pct") and r.get("pct_matched") in taken:
+            r.update(pct_matched="", unique_id_matched="", match_method="none", confidence=None,
+                     notes=f"{r.get('pct_matched')!r} is another reported name's, reworded")
+    out = _to_df(rows)
+    out.attrs.update(df.attrs)
+    return out
+
+
+def _with_enumerated(enumerated, report_names, shapefile_names, fips, unique_ids, uid_name_to_pct,
+                     missing=None):
+    """The enumerated rows, and the cascade over everything they did not claim.
+
+    A listing with a precinct the shapefile lacks (``missing``) is left open with the
+    reason: guessed at by similarity, "W6-P3,14" landed on precinct 3 alone and would have
+    drawn precinct 14's votes there.
+    """
+    missing = missing or {}
+    claimed = {p for pcts in enumerated.values() for p in pcts}
+    rest_report = [r for r in report_names if r not in enumerated and r not in missing]
+    # The cascade still sees every polygon, claimed ones too, and an answer that lands on a
+    # claimed one is cleared.  Hidden from it, KS Labette's "Parsons Ward 1 Precinct 1
+    # Exclave" -- whose polygon "Parsons Ward 1 Precinct 1" had taken -- fuzzy-matched
+    # "Precinct 3 Exclave" instead of staying open as it did before.
+    rest_df = (_match_cascade(rest_report, shapefile_names, fips, unique_ids, uid_name_to_pct)
+               if rest_report else _to_df([]))
+    by_name = {}
+    for r in rest_df.to_dict("records"):
+        taken = [p for p in str(r.get("pct_matched") or "").split("|") if p in claimed]
+        if taken:
+            r.update(pct_matched="", unique_id_matched="", match_method="none", confidence=None,
+                     notes=f"{taken[0]!r} is listed by another reported unit")
+        by_name[r["precinct_report"]] = r
+    rows = []
+    for name in report_names:
+        if name in enumerated:
+            row = _empty_row(name, fips, notes=f"lists {len(enumerated[name])} shapefile precinct(s)")
+            _fill(row, "|".join(enumerated[name]), fips, "enumerated", 100)
+            row["unique_id_matched"] = "|".join(
+                f"{fips}-:-{p}" if fips else p for p in enumerated[name])
+            rows.append(row)
+        elif name in missing:
+            rows.append(_empty_row(name, fips, notes=missing[name]))
+        elif name in by_name:
+            rows.append(by_name.pop(name))
+    df = _to_df(rows)
+    df.attrs["uid_run_won"] = rest_df.attrs.get("uid_run_won", False)
+    return df
+
+
+def _match_cascade(
+    report_names: list[str],
+    shapefile_names: list[str],
+    fips: str = "",
+    unique_ids: list[str] | None = None,
+    uid_name_to_pct: dict[str, str] | None = None,
+) -> pd.DataFrame:
+    """The exact -> normalized -> numeric -> fuzzy cascade of :func:`match_precincts`."""
+    if not shapefile_names:
+        return _to_df([_empty_row(p, fips, notes="shapefile returned 0 precincts")
+                       for p in report_names])
+
     # --- Run 1: match against shapefile PCT names ---
     rows_pct = _match_against_candidates(report_names, shapefile_names, fips)
 
@@ -1883,6 +2284,18 @@ def match_precincts(
                 # must judge "01.1" -> "01.1", not "01.1" -> a name with no
                 # digits. Dropped by _to_df, which selects CROSSWALK_COLUMNS.
                 row["_matched_uid"] = matched
+                # ID Custer: "001 Challis" matched the code "0001" by number,
+                # and "0001" is the polygon "Round Valley 1".  The code has no
+                # words to object; the polygon's name does.
+                if (row["match_method"] == "numeric_id"
+                        and _names_contradict(row["precinct_report"], pct_val)
+                        and _leads_with_number(row["precinct_report"]) != _leads_with_number(pct_val)):
+                    row["pct_matched"] = ""
+                    row["unique_id_matched"] = ""
+                    row["match_method"] = "none"
+                    row["confidence"] = ""
+                    row["notes"] = (f"Refused: number matched code '{matched}', but its polygon "
+                                    f"'{pct_val}' is named differently.")
             else:
                 row["pct_matched"] = ""
                 row["unique_id_matched"] = ""
@@ -1904,8 +2317,9 @@ def match_precincts(
                 fill_val = uid_name_to_pct.get(fill_val, fill_val)
             _fill(r, fill_val, fips, "auto_single", 100)
 
-    # A city's / village's precinct is not the township's / town's of the same
-    # name (ported from 2026-pipeline crosswalk/matcher.py).
+    _assign_splits_to_base(best_rows, shapefile_names, uid_name_to_pct, fips)
+    _assign_coded_splits_to_base(best_rows, shapefile_names, uid_name_to_pct, fips)
+    _assign_ward_precincts(best_rows, shapefile_names, fips)
     _correct_place_type(best_rows, shapefile_names, fips)
 
     # Last, after every run and every fill: a split precinct that landed on
@@ -1922,6 +2336,231 @@ def match_precincts(
     # PCT run won produces the "runs UID, shows PCT" apples-to-oranges bug.
     df.attrs["uid_run_won"] = uid_run_won
     return df
+
+
+_SPLIT_LABEL_RE = re.compile(r"^\s*0*(\d+)\s*-\s*(\S.*?)\s*$")
+_PLAIN_CODE_RE = re.compile(r"^\s*0*(\d+)\s*$")
+
+
+def _assign_splits_to_base(
+    rows: list[dict], shapefile_names: list[str],
+    uid_name_to_pct: dict[str, str] | None, fips: str,
+) -> int:
+    """Send every split of a precinct to that precinct: a many-to-one match.
+
+    Texas counties report a precinct once per overlapping district:
+    ``1005 - F99``, ``1005 - L01``, ``1005 - L02`` (Tarrant, 2,985 labels for 707
+    precincts), ``101 - FED (FED)`` (Comal), ``1 - 02`` (Nueces), ``1063-03``
+    (Dallas).  One-to-one matching left all but one of each unmatched, and the
+    part after the hyphen could win outright: Nueces' ``1 - 02`` took precinct
+    ``0002`` at 100%.
+
+    🔑 ``1-2`` also means ward 1, precinct 2 in plenty of places, so this judges
+    the county rather than the label.  The numbers before the hyphen must repeat,
+    and nearly all of them must be plain precinct codes in the shapefile.  A
+    county whose shapefile holds ``1-2`` itself has no plain ``1`` to land on, and
+    a label the shapefile has verbatim is left alone.
+    """
+    names = list(shapefile_names) + list((uid_name_to_pct or {}).values())
+    code_to_pct: dict[str, set[str]] = {}
+    for pct in shapefile_names:
+        m = _PLAIN_CODE_RE.match(str(pct))
+        if m:
+            code_to_pct.setdefault(m.group(1), set()).add(pct)
+    for uid_name, pct in (uid_name_to_pct or {}).items():
+        m = _PLAIN_CODE_RE.match(str(uid_name))
+        if m:
+            code_to_pct.setdefault(m.group(1), set()).add(pct)
+    if not code_to_pct:
+        return 0
+
+    # Wood TX draws the splits themselves (``0011-COQ``, ``0033-HAWK-ESD2``) beside
+    # its plain ``0011``.  A base with split-level polygons keeps them.
+    drawn: set[str] = set()
+    for name in [*shapefile_names, *(uid_name_to_pct or {})]:
+        m = re.match(r"^\s*0*(\d+)\s*-\s*\S", str(name))
+        if m:
+            drawn.add(m.group(1))
+
+    exact = {_exact_key(str(n)) for n in names}
+    labelled: list[tuple[dict, str]] = []
+    seen: dict[str, int] = {}
+    for row in rows:
+        label = str(row.get("precinct_report", ""))
+        plain = _PLAIN_CODE_RE.match(label)
+        if plain:
+            seen[plain.group(1)] = seen.get(plain.group(1), 0) + 1
+            continue
+        m = _SPLIT_LABEL_RE.match(label)
+        if m and row.get("match_method") != "admin_bucket":
+            seen[m.group(1)] = seen.get(m.group(1), 0) + 1
+            if _exact_key(label) not in exact:
+                labelled.append((row, m.group(1)))
+
+    if len(labelled) < 3 or len(labelled) * 4 < len(rows):
+        return 0
+    bases = {base for _, base in labelled}
+    repeats = sum(1 for base in bases if seen.get(base, 0) > 1)
+    if repeats < 3:
+        return 0
+    known = [b for b in bases if len(code_to_pct.get(b, ())) == 1]
+    if len(known) < 0.9 * len(bases):
+        return 0
+
+    moved = 0
+    for row, base in labelled:
+        pcts = code_to_pct.get(base, set())
+        if len(pcts) == 1 and base not in drawn:
+            _fill(row, next(iter(pcts)), fips, "split_of_base", 98)
+            row["notes"] = f"Split of precinct {base}"
+            moved += 1
+    if moved:
+        logger.info("matcher: %d split label(s) sent to their base precinct", moved)
+    return moved
+
+
+_DECIMAL_SPLIT_RE = re.compile(r"^(.*\S)\.0*([1-9]\d*)$")
+#: ``142-25``: a precinct number, a dash, a split number (Colorado).
+_DASHED_SPLIT_RE = re.compile(r"^(\d{1,4})\s*-\s*(\d{1,3})$")
+
+
+def _assign_coded_splits_to_base(
+    rows: list[dict], shapefile_names: list[str],
+    uid_name_to_pct: dict[str, str] | None, fips: str,
+) -> int:
+    """Splits written onto a code the shapefile draws once: a many-to-one match.
+
+    * ``CODE.n`` where ``CODE`` is a polygon spelled without its separators:
+      AR Sebastian reports ``10F124.1`` and ``10F124.2`` for ``10-F1-24``.
+    * A structural ID with one trailing letter, reported with a sibling letter,
+      whose ID without the letter is one polygon and with it is none:
+      LA East Baton Rouge ``01 002 A`` and ``01 002 B`` are both ``1-2``.
+
+    Before this one-to-one handed the polygon to one split and blanked the rest,
+    and the sub-precinct guard then cleared the first as well (it read ``124`` as
+    the base): 227 blank rows in Sebastian and 440 in East Baton Rouge.  Rows go
+    to ``split_of_base``, which is not an exact method, so a person looks.
+    """
+    targets: dict[str, str] = {}
+    for name in shapefile_names:
+        targets.setdefault(str(name), str(name))
+    for uid_name, pct in (uid_name_to_pct or {}).items():
+        targets.setdefault(str(uid_name), str(pct))
+
+    by_compact: dict[str, set[str]] = {}
+    by_key: dict[tuple, set[str]] = {}
+    for name, pct in targets.items():
+        by_compact.setdefault(_compact(name), set()).add(pct)
+        k = _structural_key(name)
+        if k is not None:
+            for v in (k, _structural_key_stripped(k)):
+                if v is not None:
+                    by_key.setdefault(v, set()).add(pct)
+
+    def _one(found: set[str] | None) -> str | None:
+        return next(iter(found)) if found and len(found) == 1 else None
+
+    moved = 0
+    lettered: dict[tuple, list[dict]] = {}
+    for row in rows:
+        if row.get("match_method") == "admin_bucket":
+            continue
+        label = str(row.get("precinct_report") or "").strip()
+        current = row.get("pct_matched") or ""
+        m = _DECIMAL_SPLIT_RE.match(label)
+        if m and not by_compact.get(_compact(label)):
+            base = _one(by_compact.get(_compact(m.group(1))))
+            if base and (not current or current == base):
+                _fill(row, base, fips, "split_of_base", 97)
+                row["notes"] = f"Split {m.group(2)} of {base}"
+                moved += 1
+            continue
+        k = _structural_key(label)
+        if (k and len(k) >= 2 and k[-1][0] == "a" and len(k[-1][1]) == 1
+                and not by_key.get(k) and not by_key.get(_structural_key_stripped(k) or ())):
+            base_key = k[:-1]
+            stripped = _structural_key_stripped(base_key)
+            base = _one(by_key.get(base_key)) or (_one(by_key.get(stripped)) if stripped else None)
+            if base and (not current or current == base):
+                lettered.setdefault((base, base_key), []).append(row)
+    for (base, _bk), group in lettered.items():
+        letters = {_structural_key(str(r["precinct_report"]))[-1][1] for r in group}
+        if len(letters) < 2:
+            continue  # one lettered label is not evidence of a split
+        for row in group:
+            _fill(row, base, fips, "split_of_base", 97)
+            row["notes"] = f"Lettered split of {base}"
+            moved += 1
+
+    # * ``PRECINCT-SPLIT`` where the polygon carries the precinct's number alone:
+    #   CO Adams reports ``142-25``, ``142-26``, ``142-27`` and ``142-28`` for
+    #   ``Adams 142``, and Boulder ``406-14`` and ``406-15`` for ``Boulder 406``.
+    #   Two or more labels must share the precinct number (a lone ``071-38`` is
+    #   left to the number rules), and a label whose digits run together name a
+    #   polygon is a code, not a split (TN Shelby's ``10-01`` is ``1001``).
+    by_number: dict[int, set[str]] = {}
+    spelled: set[str] = set()      # every polygon's digits as written, zeros kept
+    for name, pct in targets.items():
+        runs = _DIGIT_RUN_RE.findall(name)
+        if len(runs) == 1:
+            by_number.setdefault(int(runs[0]), set()).add(pct)
+        spelled.add("".join(runs))
+    dashed: dict[int, list[dict]] = {}
+    for row in rows:
+        if row.get("match_method") == "admin_bucket":
+            continue
+        m = _DASHED_SPLIT_RE.match(str(row.get("precinct_report") or "").strip())
+        # Zeros kept: "001-69" is not the polygon "169", but "10-01" is "1001".
+        if m and m.group(1) + m.group(2) not in spelled:
+            dashed.setdefault(int(m.group(1)), []).append(row)
+    for number, group in dashed.items():
+        base = _one(by_number.get(number))
+        if not base or len({str(r["precinct_report"]).strip() for r in group}) < 2:
+            continue
+        for row in group:
+            current = row.get("pct_matched") or ""
+            if current and current != base:
+                continue
+            _fill(row, base, fips, "split_of_base", 97)
+            row["notes"] = f"Split {_DASHED_SPLIT_RE.match(str(row['precinct_report']).strip()).group(2)} of {base}"
+            moved += 1
+    if moved:
+        logger.info("matcher: %d coded split(s) sent to their base precinct", moved)
+    return moved
+
+
+_PLACE_PRECINCT_RE = re.compile(r"^(?:city of\s+)?(.+?),\s*(?:pct|precinct)\.?\s*0*(\d+)\s*$", re.I)
+_PLACE_WARD_PRECINCT_RE = re.compile(
+    r"^(?:city of\s+)?(.+?),\s*(?:ward|district)\s*\d+,\s*(?:pct|precinct)\.?\s*0*(\d+)\s*$", re.I)
+
+
+def _assign_ward_precincts(rows: list[dict], shapefile_names: list[str], fips: str) -> int:
+    """``City of Flint, Precinct 11`` is the shapefile's ``Ward 4, Precinct 11``.
+
+    Flint and Pontiac number precincts across the whole city and the county's
+    label leaves the ward out.  Fuzzy scoring read ``Precinct 11`` as ``Ward 1,
+    Precinct 1`` at 95%.  The number is unique in the city, so there's nothing to
+    guess; a number that appears under two wards stays as it was.
+    """
+    by_place: dict[tuple[str, str], list[str]] = {}
+    for pct in shapefile_names:
+        m = _PLACE_WARD_PRECINCT_RE.match(str(pct))
+        if m:
+            by_place.setdefault((m.group(1).strip().lower(), m.group(2)), []).append(pct)
+    if not by_place:
+        return 0
+    moved = 0
+    for row in rows:
+        if row.get("match_method") in ("exact_uid", "exact_pct"):
+            continue
+        m = _PLACE_PRECINCT_RE.match(str(row.get("precinct_report", "")))
+        if not m or _PLACE_WARD_PRECINCT_RE.match(str(row.get("precinct_report", ""))):
+            continue
+        hits = by_place.get((m.group(1).strip().lower(), m.group(2)), [])
+        if len(hits) == 1:
+            _fill(row, hits[0], fips, "ward_omitted", 98)
+            moved += 1
+    return moved
 
 
 _PLACE_TYPE_RE = re.compile(
@@ -2475,6 +3114,152 @@ def _is_admin_bucket(name: str) -> bool:
     return is_admin_bucket(name)
 
 
+# ---------------------------------------------------------------------------
+# Enumerated names: a reported unit that lists the precincts it combines
+# ---------------------------------------------------------------------------
+#
+# Jackson County MO (2026-11-15) reports polling groups by listing precincts, and its
+# shapefile splits each precinct into lettered pieces:
+#
+#     report  "B101,02,03,10,11"   -> B1 precincts 1, 2, 3, 10, 11
+#             "B205, B6 03,04,05"  -> B2 5; B6 3, 4, 5        (the code carries forward)
+#     shape   "B1-01/A", "B1-01/B", "B1-02/A", ...
+#
+# and Kansas City, inside it, lists ward precincts:
+#
+#     report  "Kansas City W6-P3,7,8,20,22"
+#     shape   "Kansas City Ward 06 Precinct 03", ...
+#
+# No similarity score can join "B101,02" to five polygons; reading the list can, and
+# exactly.  A name is taken here only if every item it lists is found, and the stage
+# steps aside -- leaving the cascade to decide -- for a one-item name that is one polygon.
+
+_ENUM_WP = re.compile(r"^(?P<place>.*?)\s*\bW(?:ARD)?\s*0*(?P<w>\d+)\s*-?\s*P(?:CT|RECINCT)?\s*-?\s*0*(?P<p>\d+)$")
+_ENUM_CN = re.compile(r"^(?P<code>[A-Z]{1,3}\d?)\s*[- ]\s*0*(?P<n>\d{1,3})$")
+_ENUM_CN_FUSED = re.compile(r"^(?P<code>[A-Z]{1,3}\d?)(?P<n>\d{2})$")
+_ENUM_NUM = re.compile(r"^0*(\d{1,3})$")
+_SHP_WP = re.compile(r"^(?P<place>.*?)\s*\bWARD\s*0*(?P<w>\d+)\s*,?\s*PRECINCT\s*0*(?P<p>\d+)\s*$")
+#: "B1-04/A" and, once, "B1-08A" -- the piece letter with no slash.
+_SHP_CN = re.compile(r"^\W*(?P<code>[A-Z]{1,3}\d?)-0*(?P<n>\d{1,3})(?:/\S*|[A-Z])?$")
+
+
+def _enum_place(text: str) -> str:
+    return " ".join(re.findall(r"[A-Z]+", text.upper()))
+
+
+def _shapefile_enum_index(shapefile_names: list[str]) -> dict[tuple, list[str]]:
+    """``{key: [PCT, ...]}`` -- every piece of every precinct, under that precinct's key."""
+    index: dict[tuple, list[str]] = {}
+    for name in shapefile_names:
+        text = " ".join(str(name).upper().split())
+        m = _SHP_WP.match(text)
+        if m:
+            key = ("wp", _enum_place(m.group("place")), int(m.group("w")), int(m.group("p")))
+        else:
+            m = _SHP_CN.match(text)
+            if not m:
+                continue
+            key = ("cn", m.group("code"), int(m.group("n")))
+        index.setdefault(key, []).append(name)
+    return index
+
+
+def _report_enum_keys(name: str, codes: set[str]) -> list[tuple] | None:
+    """The precinct keys a reported name lists, or ``None`` if it is not such a list."""
+    text = " ".join(str(name).upper().split())
+    # Kansas City once writes "W15,P-1,2,4,11" for "W15-P1,2,4,11".
+    text = re.sub(r"\bW(\d+)\s*,\s*P\s*-?\s*", r"W\1-P", text)
+    items = [p.strip() for p in re.split(r"[,&]", text) if p.strip()]
+    if not items:
+        return None
+    keys: list[tuple] = []
+    carry: tuple | None = None          # ("wp", place, ward) or ("cn", code)
+    for item in items:
+        m = _ENUM_WP.match(item)
+        if m:
+            carry = ("wp", _enum_place(m.group("place")), int(m.group("w")))
+            keys.append((*carry, int(m.group("p"))))
+            continue
+        m = _ENUM_CN.match(item) or _ENUM_CN_FUSED.match(item)
+        if m and m.group("code") in codes:
+            carry = ("cn", m.group("code"))
+            keys.append((*carry, int(m.group("n"))))
+            continue
+        m = _ENUM_NUM.match(item)
+        if m and carry is not None:
+            keys.append((*carry, int(m.group(1))))
+            continue
+        return None
+    return keys
+
+
+def _resolve_enum_key(key: tuple, index: dict[tuple, list[str]]) -> list[str] | None:
+    if key in index:
+        return index[key]
+    if key[0] == "wp" and not key[1]:
+        # No place written on the report ("W6-P3"): only a ward/precinct pair one place has.
+        found = [v for k, v in index.items() if k[0] == "wp" and k[2:] == key[2:]]
+        return found[0] if len(found) == 1 else None
+    if key[0] == "wp":
+        # A place the report writes and the shapefile does not ("Kansas City" vs none).
+        found = [v for k, v in index.items() if k[0] == "wp" and k[2:] == key[2:]
+                 and (not k[1] or k[1] == key[1])]
+        return found[0] if len(found) == 1 else None
+    return None
+
+
+def _key_label(key: tuple) -> str:
+    return f"Ward {key[2]} Precinct {key[3]}" if key[0] == "wp" else f"{key[1]}-{key[2]:02d}"
+
+
+def _enumerated_matches(
+    report_names: list[str], shapefile_names: list[str], missing: dict[str, str] | None = None,
+) -> dict[str, list[str]]:
+    """``{report name: [PCT, ...]}`` for the names that list precincts, all of them found.
+
+    ``missing`` collects, per listing name that is not taken, the precincts the shapefile
+    does not have -- so a reviewer is told why, rather than left to guess.
+    """
+    index = _shapefile_enum_index(shapefile_names)
+    if not index:
+        return {}
+    codes = {k[1] for k in index if k[0] == "cn"}
+    out: dict[str, list[str]] = {}
+    for name in report_names:
+        if _is_admin_bucket(name):
+            continue
+        keys = _report_enum_keys(name, codes)
+        if not keys:
+            continue
+        pcts: list[str] = []
+        absent = []
+        for key in keys:
+            found = _resolve_enum_key(key, index)
+            if not found:
+                absent.append(_key_label(key))
+                continue
+            pcts.extend(p for p in found if p not in pcts)
+        if absent:
+            if missing is not None:
+                missing[name] = ("not in the shapefile: " + ", ".join(absent)
+                                 + (f"; found: {'|'.join(pcts)}" if pcts else ""))
+            continue
+        # A ward/precinct pair is an exact key even alone; a lone code-number naming one
+        # polygon is an ordinary name match, left to the cascade.
+        if len(keys) > 1 or len(pcts) > 1 or keys[0][0] == "wp":
+            out[name] = pcts
+    # A polygon two reported names both list is a conflict for a person, not for this.
+    owners: dict[str, list[str]] = {}
+    for name, pcts in out.items():
+        for p in pcts:
+            owners.setdefault(p, []).append(name)
+    contested = {n for names in owners.values() if len(names) > 1 for n in names}
+    if contested:
+        logger.warning("matcher: %d enumerated name(s) list the same polygon; left to review: %s",
+                       len(contested), sorted(contested)[:5])
+    return {n: p for n, p in out.items() if n not in contested}
+
+
 def _empty_row(pct_report: str, fips: str, notes: str = "") -> dict:
     return {
         "precinct_report":   pct_report,
@@ -2504,3 +3289,174 @@ def _to_df(rows: list[dict]) -> pd.DataFrame:
         result["confidence"], errors="coerce",
     ).astype(pd.Int64Dtype())
     return result
+
+
+# ---------------------------------------------------------------------------
+# Multi-polygon precincts
+# ---------------------------------------------------------------------------
+
+#: How a shapefile writes "a piece of polygon X": ``X:M`` (Utah), ``X - OSGOOD``
+#: (IN Ripley), ``X ANX`` -- and, only for a family whose base isn't drawn,
+#: ``X Exclave A`` (Kansas) and a letter on the number (Volusia ``Precinct
+#: 103A`` / ``103B``).
+#:
+#: Measured 2026-11-10: joined to a polygon a row already holds, a lettered
+#: piece was right 32 times and wrong 95 (LA County's ``0070005A`` and
+#: ``0070005B`` are two precincts; KS Lyon keeps ``04A`` apart and folds ``05A``
+#: in), and an exclave 7 and 12.  As a family for a blank row: 50 and 0.
+_PIECE_RES = (
+    re.compile(r"^(.*\S):[^:]+$"),
+    re.compile(r"^(.*\S)\s+-\s*[A-Za-z].*$"),
+    re.compile(r"^(.*\S)\s+(?:anx|annex)$", re.I),
+)
+_FAMILY_ONLY_RES = (
+    re.compile(r"^(.*\S)\s+(?:exclave|enclave)\b.*$", re.I),
+    re.compile(r"^(.*\d)[A-Za-z]$"),
+)
+
+#: Below every exact method on purpose: a polygon joined this way is an
+#: inference about how the county drew its pieces, and the row goes to review.
+SUB_POLYGON_CONFIDENCE = 90
+
+
+def _compact(value) -> str:
+    """Letters and digits only, upper case: ``11 CC 1`` and ``11CC1`` agree."""
+    return re.sub(r"[^0-9A-Za-z]", "", str(value or "")).upper()
+
+
+def _sub_polygon_parents(label: str, *, family: bool = True) -> list[str]:
+    out = []
+    for rx in (*_PIECE_RES, *_FAMILY_ONLY_RES) if family else _PIECE_RES:
+        m = rx.match(str(label).strip())
+        if m and m.group(1).strip() and m.group(1).strip() not in out:
+            out.append(m.group(1).strip())
+    return out
+
+
+def attach_sub_polygons(match_df: pd.DataFrame, shapefile_pcts: list[str], fips: str = "") -> pd.DataFrame:
+    """Give a precinct the pieces the shapefile draws separately.
+
+    Utah writes ``Precinct 02HOWL`` and ``Precinct 02HOWL:M``, Indiana's Ripley
+    ``CENTER 01`` and ``CENTER 01 - OSGOOD``, Kansas ``Florence Ward 1`` and
+    ``Florence Ward 1 Exclave``; the results report the precinct once.  The
+    matcher found the base polygon and left the piece unclaimed, so the row was
+    an incomplete answer (247 of the 324 disagreements in the 2026-11-10
+    benchmark) and the piece an orphan.
+
+    Two moves, both only onto polygons **no row claims**:
+
+    * an unclaimed piece joins the one row that claims its base;
+    * a reported precinct with no match takes every unclaimed piece whose base
+      it names, when the base is not a polygon itself (Volusia ``103`` ->
+      ``Precinct 103A|Precinct 103B``, UT Iron ``11 BH`` -> ``11BH:1|11BH:2``)
+      and no other blank row names the same base.
+
+    A changed row's method becomes ``sub_polygons`` at
+    :data:`SUB_POLYGON_CONFIDENCE`: not an exact method, so the county is
+    looked at (it already was, for the orphan).
+    """
+    if match_df.empty or not shapefile_pcts:
+        return match_df
+    rows = match_df.to_dict("records")
+    universe = [str(p).strip() for p in shapefile_pcts if str(p).strip()]
+    uset = set(universe)
+    claimed: dict[str, list[int]] = {}
+    for i, r in enumerate(rows):
+        if r.get("match_method") == "admin_bucket":
+            continue
+        for part in str(r.get("pct_matched") or "").split("|"):
+            if part.strip():
+                claimed.setdefault(part.strip(), []).append(i)
+    orphans = [p for p in universe if p not in claimed]
+    if not orphans:
+        return match_df
+
+    def _mark(row: dict, parts: list[str], note: str) -> None:
+        row["pct_matched"] = "|".join(parts)
+        row["unique_id_matched"] = "|".join(f"{fips}-:-{p}" if fips else p for p in parts)
+        row["match_method"] = "sub_polygons"
+        conf = row.get("confidence")
+        try:
+            conf = float(conf)
+        except (TypeError, ValueError):
+            conf = SUB_POLYGON_CONFIDENCE
+        row["confidence"] = min(conf if conf == conf else SUB_POLYGON_CONFIDENCE, SUB_POLYGON_CONFIDENCE)
+        row["notes"] = note
+
+    changed = 0
+    # 1. A piece joins the row that holds its base.
+    by_row: dict[int, list[str]] = {}
+    unplaced: list[str] = []
+    # A claimed polygon's own base, so a piece can also follow a sibling piece
+    # when the base itself isn't drawn (UT Iron "11CC5:1" claimed, "11CC5:2" not).
+    #
+    # Only a row whose REPORT names the base takes a piece: UT Summit reports
+    # "22ECOR:5", one piece, and must not be handed "22ECOR:8" as well.
+    def _names(i: int, base: str) -> bool:
+        rep = str(rows[i].get("precinct_report") or "")
+        if "(" in rep or "(" in base:
+            # Normalizing drops a parenthesis, and CT Orange's "(District 1)"
+            # is the precinct: "Orange ... Center (District 1)" does not name
+            # "Orange ... Center", the base of districts 2 and 3 as well.
+            return _compact(rep) == _compact(base)
+        return (_normalize_name(rep) == _normalize_name(base)
+                or (_compact(rep) != "" and _compact(rep) == _compact(base)))
+
+    sibling_owner: dict[str, set[int]] = {}
+    for pct, idx in claimed.items():
+        for b in _sub_polygon_parents(pct, family=False):
+            if b not in uset:
+                sibling_owner.setdefault(b, set()).update(idx)
+    for p in orphans:
+        bases = _sub_polygon_parents(p, family=False)
+        owners = {i for b in bases if b in uset for i in claimed.get(b, []) if _names(i, b)}
+        if not owners:
+            owners = {i for b in bases for i in sibling_owner.get(b, ()) if _names(i, b)}
+        if len(owners) == 1:
+            by_row.setdefault(owners.pop(), []).append(p)
+        else:
+            unplaced.append(p)
+    for i, pieces in by_row.items():
+        row = rows[i]
+        parts = [x for x in str(row["pct_matched"]).split("|") if x.strip()] + sorted(pieces)
+        _mark(row, parts, f"Also given the separately drawn piece(s) {sorted(pieces)} of its polygon.")
+        changed += 1
+
+    # 2. A blank row takes a family of pieces whose base is not drawn.  The
+    # base is compared normalized and also as bare letters and digits, because
+    # normalizing reads UT Iron's "11 CC 1" as a sequence number plus "CC 1".
+    families: dict[str, set[str]] = {}
+    for p in unplaced:
+        for b in _sub_polygon_parents(p):
+            if b not in uset:
+                families.setdefault(b, set()).add(p)
+    if families:
+        blank_idx = [i for i, r in enumerate(rows)
+                     if not r.get("pct_matched") and r.get("match_method") != "admin_bucket"]
+        keys = {i: (_normalize_name(str(rows[i].get("precinct_report") or "")),
+                    _compact(rows[i].get("precinct_report")))
+                for i in blank_idx}
+        taken: dict[int, set[str]] = {}
+        contested: set[int] = set()
+        for base, pieces in families.items():
+            bn, bc = _normalize_name(base), _compact(base)
+            hits = [i for i in blank_idx
+                    if (bn and keys[i][0] == bn) or (bc and keys[i][1] == bc)]
+            if len(hits) != 1:
+                continue
+            if hits[0] in taken:
+                contested.add(hits[0])
+            taken.setdefault(hits[0], set()).update(pieces)
+        for i, pieces in taken.items():
+            if i in contested:
+                continue  # two different bases named by one report: no guess
+            pieces_l = sorted(pieces)
+            _mark(rows[i], pieces_l,
+                  f"Matched the separately drawn pieces {pieces_l} of one precinct.")
+            changed += 1
+    if not changed:
+        return match_df
+    logger.info("matcher: %d row(s) given separately drawn polygon pieces", changed)
+    out = _to_df(rows)
+    out.attrs.update(match_df.attrs)
+    return out
